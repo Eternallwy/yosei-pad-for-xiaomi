@@ -38,6 +38,15 @@ object PadUiLogic {
         return w to h
     }
 
+    /** Fit the complete decoded desktop in the area left by the controls and IME. */
+    fun fitDesktop(width: Int, height: Int, frameWidth: Int, frameHeight: Int): Pair<Int, Int> {
+        if (width <= 0 || height <= 0) return 0 to 0
+        if (frameWidth <= 0 || frameHeight <= 0) return width to height
+        val scale = minOf(width.toDouble() / frameWidth, height.toDouble() / frameHeight)
+        return (frameWidth * scale).roundToInt().coerceIn(1, width) to
+            (frameHeight * scale).roundToInt().coerceIn(1, height)
+    }
+
     data class HomeCardLayoutMetrics(
         val useGrid: Boolean,
         val columns: Int,

@@ -123,7 +123,7 @@ class MainActivity : ComponentActivity() {
     private var customKeys by mutableStateOf<List<CustomKeyItem>>(emptyList())
     private var previews by mutableStateOf<Map<String, MacPreviewSnapshot>>(emptyMap())
     private var stickyMods by mutableLongStateOf(0L)
-    private var controlsVisible by mutableStateOf(true)
+    private var controlsVisible by mutableStateOf(false)
     private var viewportZoom by mutableFloatStateOf(1f)
     private var pointerLifted by mutableStateOf(false)
     private var settingsSheetPage by mutableStateOf<SettingsPage?>(null)
@@ -468,7 +468,7 @@ class MainActivity : ComponentActivity() {
                         stopMicStream()
                         viewportZoom = 1f
                         pointerLifted = false
-                        controlsVisible = true
+                        controlsVisible = false
                         inAppTextInputFocused = false
                         hiddenImeBufferNonEmpty = false
                         virtualDelConsumedByIme = false
@@ -717,6 +717,7 @@ class MainActivity : ComponentActivity() {
                                         cursorStateFlow = session.cursor,
                                         pointerLifted = pointerLifted,
                                         controlsVisible = controlsVisible,
+                                        onToggleControls = { controlsVisible = !controlsVisible },
                                         viewportZoom = viewportZoom,
                                         preferences = preferences,
                                         macApps = macApps,
@@ -910,6 +911,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::session.isInitialized) {
+            val desktop = session.state.value as? SessionState.Connected
+            if (desktop?.sessionMode == SessionMode.DESKTOP && desktop.firstFrameReceived) {
+                setImmersiveMode(true)
+            }
+        }
         // Android 10+ restricts background clipboard reads: when returning to Yosei Pad from
         // Gallery/WeChat/Chrome/etc., automatically sync any newly copied tablet text or image to Mac.
         if (hasFocus &&
@@ -1073,9 +1080,9 @@ class MainActivity : ComponentActivity() {
         controller.isAppearanceLightNavigationBars = lightIcons
         if (immersive) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            controller.hide(WindowInsetsCompat.Type.navigationBars())
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.show(WindowInsetsCompat.Type.systemBars())

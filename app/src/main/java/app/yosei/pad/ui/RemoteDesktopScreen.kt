@@ -66,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
@@ -111,6 +112,8 @@ import app.yosei.pad.protocol.SessionState
 import app.yosei.pad.protocol.SystemEdgeState
 import app.yosei.pad.protocol.YoseiWire
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 
 private val AGENT_COLORS = listOf(
@@ -133,6 +136,7 @@ fun RemoteDesktopScreen(
     cursorStateFlow: StateFlow<RemoteCursorState>,
     pointerLifted: Boolean,
     controlsVisible: Boolean,
+    onToggleControls: () -> Unit,
     viewportZoom: Float,
     preferences: PadPreferences,
     macApps: List<MacAppItem>,
@@ -191,6 +195,13 @@ fun RemoteDesktopScreen(
     var showShortcutsMenu by remember { mutableStateOf(false) }
     var showAppSwitcher by remember { mutableStateOf(false) }
     var keyboardOpen by remember { mutableStateOf(false) }
+
+    // Back also toggles controls on tablets that reserve multi-finger gestures.
+    BackHandler(enabled = !keyboardOpen &&
+        !showSessionPanel && !showShortcutsMenu && !showAppSwitcher &&
+        !(preferences.gameOverlayMode == GameSessionOverlayMode.CONTROLLER &&
+            preferences.controllerPlacement == ControllerInSessionPlacement.CONTROLLER_ONLY)
+    ) { onToggleControls() }
 
     BackHandler(enabled = showSessionPanel || showShortcutsMenu || showAppSwitcher || keyboardOpen) {
         when {
@@ -439,8 +450,18 @@ fun RemoteDesktopScreen(
                 .weight(1f)
                 .background(Color.Black)
         ) {
-            val viewW = constraints.maxWidth
-            val viewH = constraints.maxHeight
+            // Only resolution changes affect layout. Do not recompose for bitrate or FPS.
+            val frameFlow = remember(videoStatsFlow) {
+                videoStatsFlow.map { it.width to it.height }.distinctUntilChanged()
+            }
+            val frame by frameFlow.collectAsState(initial = 0 to 0)
+            val knownFrame = frame.first > 0 && frame.second > 0
+            val (viewW, viewH) = PadUiLogic.fitDesktop(
+                constraints.maxWidth, constraints.maxHeight,
+                if (knownFrame) frame.first else logicalWidth,
+                if (knownFrame) frame.second else logicalHeight
+            )
+            val density = LocalDensity.current
 
             // Invisible native Android IME input bridge (§7.1: preserves CJK composition & associative prediction!)
             if (keyboardOpen) {
@@ -481,124 +502,132 @@ fun RemoteDesktopScreen(
                 )
             }
 
-            // Live HEVC Mac TextureView (composes cleanly with Compose zoom, liquid-glass sheets & preview capture)
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = true
-                        liveTextureView = this
-                        onTextureViewReady(this)
-                        var currentSurface: Surface? = null
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                currentSurface?.release()
-                                val s = Surface(st)
-                                currentSurface = s
-                                decoder.attachSurface(s)
-                                onRequestKeyframe()
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                // MediaCodec renders directly into the same SurfaceTexture; no reconfigure needed
-                            }
-
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                liveTextureView = null
-                                onTextureViewReady(null)
-                                decoder.attachSurface(null)
-                                currentSurface?.release()
-                                currentSurface = null
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                        }
-                        setOnTouchListener { v, ev ->
-                            touchController.onTouchEvent(ev, v.width, v.height)
-                        }
-                        setOnHoverListener { v, ev ->
-                            touchController.onHoverEvent(ev, v.width, v.height)
-                        }
-                        setOnGenericMotionListener { v, ev ->
-                            touchController.onGenericMotionEvent(ev, v.width, v.height)
-                        }
-                        setOnContextClickListener { true }
-                        // §6.7 Cross-App Drag & Drop onto Mac screen
-                        setOnDragListener { v, ev ->
-                            when (ev.action) {
-                                DragEvent.ACTION_DRAG_STARTED -> true
-                                DragEvent.ACTION_DRAG_ENTERED -> {
-                                    externalDragHovering = true
-                                    true
-                                }
-                                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
-                                    externalDragHovering = false
-                                    true
-                                }
-                                DragEvent.ACTION_DROP -> {
-                                    externalDragHovering = false
-                                    val clip = ev.clipData
-                                    if (clip != null && clip.itemCount > 0 && v.width > 0 && v.height > 0) {
-                                        val nx = (ev.x / v.width.toFloat()).coerceIn(0f, 1f)
-                                        val ny = (ev.y / v.height.toFloat()).coerceIn(0f, 1f)
-                                        onDropExternalClip(ev, nx, ny)
-                                        true
-                                    } else false
-                                }
-                                else -> true
-                            }
-                        }
-                    }
-                },
+            // Keep the cursor, drag target and touch coordinates in the video's exact bounds.
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .onGloballyPositioned { coords ->
-                        videoBoundsInRoot = coords.boundsInRoot()
-                    }
-                    .graphicsLayer(
-                        scaleX = viewportZoom,
-                        scaleY = viewportZoom
-                    )
-            )
+                    .align(Alignment.Center)
+                    .size(with(density) { viewW.toDp() }, with(density) { viewH.toDp() })
+                    .clipToBounds()
+            ) {
+                // Live HEVC Mac TextureView (composes cleanly with Compose zoom, liquid-glass sheets & preview capture)
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = true
+                            liveTextureView = this
+                            onTextureViewReady(this)
+                            var currentSurface: Surface? = null
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                    currentSurface?.release()
+                                    val s = Surface(st)
+                                    currentSurface = s
+                                    decoder.attachSurface(s)
+                                    onRequestKeyframe()
+                                }
 
-            // §6.7 Cross-App Drag & Drop hover outline
-            if (externalDragHovering) {
-                Box(
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                    // MediaCodec renders directly into the same SurfaceTexture; no reconfigure needed
+                                }
+
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    liveTextureView = null
+                                    onTextureViewReady(null)
+                                    decoder.attachSurface(null)
+                                    currentSurface?.release()
+                                    currentSurface = null
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            }
+                            setOnTouchListener { v, ev ->
+                                touchController.onTouchEvent(ev, v.width, v.height)
+                            }
+                            setOnHoverListener { v, ev ->
+                                touchController.onHoverEvent(ev, v.width, v.height)
+                            }
+                            setOnGenericMotionListener { v, ev ->
+                                touchController.onGenericMotionEvent(ev, v.width, v.height)
+                            }
+                            setOnContextClickListener { true }
+                            // §6.7 Cross-App Drag & Drop onto Mac screen
+                            setOnDragListener { v, ev ->
+                                when (ev.action) {
+                                    DragEvent.ACTION_DRAG_STARTED -> true
+                                    DragEvent.ACTION_DRAG_ENTERED -> {
+                                        externalDragHovering = true
+                                        true
+                                    }
+                                    DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
+                                        externalDragHovering = false
+                                        true
+                                    }
+                                    DragEvent.ACTION_DROP -> {
+                                        externalDragHovering = false
+                                        val clip = ev.clipData
+                                        if (clip != null && clip.itemCount > 0 && v.width > 0 && v.height > 0) {
+                                            val nx = (ev.x / v.width.toFloat()).coerceIn(0f, 1f)
+                                            val ny = (ev.y / v.height.toFloat()).coerceIn(0f, 1f)
+                                            onDropExternalClip(ev, nx, ny)
+                                            true
+                                        } else false
+                                    }
+                                    else -> true
+                                }
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(8.dp)
-                        .border(2.dp, palette.accent.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
-                        .background(palette.accent.copy(alpha = 0.08f), RoundedCornerShape(16.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    LiquidGlassSurface(
-                        cornerRadius = 18.dp,
-                        backdrop = glassBackdrop,
-                        blurRadius = 18.dp,
-                        tintAlpha = 0.48f,
-                        shadowElevation = 14.dp
-                    ) {
-                        Text(
-                            text = if (isZh) "松开以粘贴到 Mac" else "Drop to Paste on Mac",
-                            color = palette.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 11.dp)
+                        .onGloballyPositioned { coords ->
+                            videoBoundsInRoot = coords.boundsInRoot()
+                        }
+                        .graphicsLayer(
+                            scaleX = viewportZoom,
+                            scaleY = viewportZoom
                         )
+                )
+
+                // §6.7 Cross-App Drag & Drop hover outline
+                if (externalDragHovering) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(8.dp)
+                            .border(2.dp, palette.accent.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                            .background(palette.accent.copy(alpha = 0.08f), RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LiquidGlassSurface(
+                            cornerRadius = 18.dp,
+                            backdrop = glassBackdrop,
+                            blurRadius = 18.dp,
+                            tintAlpha = 0.48f,
+                            shadowElevation = 14.dp
+                        ) {
+                            Text(
+                                text = if (isZh) "松开以粘贴到 Mac" else "Drop to Paste on Mac",
+                                color = palette.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 11.dp)
+                            )
+                        }
                     }
                 }
-            }
 
-            // Remote Mac Cursor + Pointer Lift Ring (§8.6) — isolated leaf composable so 120Hz cursor updates
-            // never recompose RemoteDesktopScreen or MainActivity!
-            RemoteCursorOverlay(
-                cursorStateFlow = cursorStateFlow,
-                touchMode = preferences.touchMode,
-                pointerLifted = pointerLifted,
-                viewW = viewW,
-                viewH = viewH,
-                viewportZoom = viewportZoom
-            )
+                // Remote Mac Cursor + Pointer Lift Ring (§8.6) — isolated leaf composable so 120Hz cursor updates
+                // never recompose RemoteDesktopScreen or MainActivity!
+                RemoteCursorOverlay(
+                    cursorStateFlow = cursorStateFlow,
+                    touchMode = preferences.touchMode,
+                    pointerLifted = pointerLifted,
+                    viewW = viewW,
+                    viewH = viewH,
+                    viewportZoom = viewportZoom
+                )
+            }
 
             // §4.4 Zoom Minimap ("Mac 屏幕示意图", Liquid Glass floating card — only shown when zoomed)
             if (viewportZoom > 1.02f) {
@@ -1160,7 +1189,7 @@ fun RemoteDesktopScreen(
     }
 
     // §5 True In-Window Liquid-Glass "会话" Panel (real live Mac video blur & refraction!)
-    // Collect videoStatsFlow & micLevelFlow ONLY while panel is open to avoid idle recompositions.
+    // Only the panel needs frequent bitrate, FPS and microphone updates.
     if (showSessionPanel) {
         val videoStats by videoStatsFlow.collectAsState()
         val micLevel by micLevelFlow.collectAsState()

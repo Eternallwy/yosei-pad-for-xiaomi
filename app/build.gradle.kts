@@ -8,11 +8,11 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "app.yosei.pad"
+        applicationId = "app.yosei.pad.immersive"
         minSdk = 29
         targetSdk = 35
         versionCode = 2
-        versionName = "0.9.29-pad.2"
+        versionName = "0.9.29-pad.2-immersive.1"
     }
 
     signingConfigs {

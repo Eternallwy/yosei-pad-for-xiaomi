@@ -2,18 +2,18 @@
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei Pad Icon" />
 </p>
 
-<h1 align="center">Yosei Pad (Android Tablet)</h1>
+<h1 align="center">Yosei Pad for Xiaomi · 小米平板沉浸版</h1>
 
 <p align="center">
   <b>简体中文</b> · <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  在 Android 平板上还原原生 iOS / iPadOS <b>Yosei</b> 远程 Mac 工作空间体验，完整协议级兼容 macOS <code>Yosei.app</code> (v0.9.29)。
+  在小米平板上全屏使用 Mac，调出工具栏或软键盘时也能保持桌面原有比例。
 </p>
 
 <p align="center">
-  <a href="https://github.com/GuangYiDing/yosei-pad/releases/latest"><b>Download Latest Release (v0.9.29-pad.2)</b></a> ·
+  <a href="#下载与安装"><b>安装沉浸版</b></a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
   <span>arm64-v8a &amp; x86_64</span>
@@ -21,7 +21,17 @@
 
 ---
 
-## 实机演示截图（OPPO Pad Mini 2520×1680 实拍，隐私已脱敏）
+感谢 **Yosei Pad** 的作者 [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) 开源这个项目，让我们能在 Android 平板上远程操作 Mac。本分支基于上游 `v0.9.29-pad.2`，针对小米平板优化了全屏显示和触控操作。
+
+## 沉浸版改了什么
+
+- **进入桌面后默认全屏**，自动隐藏 Android 状态栏、导航栏和应用的上下工具栏。从屏幕边缘滑动可以临时唤出系统栏。
+- **四指轻点画面**即可显示或收起上下工具栏。沉浸版也支持用 **Android 返回键或返回手势**切换工具栏。软键盘或会话面板打开时，返回操作会优先关闭它们。
+- **桌面始终保持原有比例**。工具栏或软键盘占用空间时，画面会等比缩小并居中，边缘可能留黑。光标、触控和拖放位置会随画面一起调整。
+
+在小米平板 6 Pro（Android 15）上连接 Mac 端 Yosei `0.9.29` 横屏实测，桌面全屏时为 **2880 × 1800**，展开上下工具栏后为 **2512 × 1570**，收起后恢复全屏。两种尺寸都保持 **16∶10**。
+
+## 上游实机演示截图（OPPO Pad Mini 2520×1680 实拍，隐私已脱敏）
 
 ### 首页、多设备、内置 Tailscale 与设置
 
@@ -130,7 +140,12 @@
 
 ## 下载与安装
 
-直接前往 [GitHub Releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) 下载正式签名版 `YoseiPad-v0.9.29-pad.2-release.apk`（附 `SHA256SUMS.txt` 校验文件）：
+**小米平板沉浸版**的应用名为「Yosei 沉浸版」，包名为 `app.yosei.pad.immersive`。可以和原版同时安装，两者各自保存设置和配对信息。首次连接时，请在沉浸版中选择 Mac，输入 Mac 上显示的配对码。
+
+要试用沉浸版，请在本仓库根目录运行 `gradle :app:assembleDebug`，将生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到平板。正式签名步骤见[本地构建与校验](#本地构建与校验)。
+
+[GuangYiDing 的 Releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) 提供上游原版 APK，不包含本分支的沉浸式修改。
+
 - **系统要求**：Android 10 (API 29) 及以上，兼容 Android 15/16/17 16 KB 页大小设备。
 - **Mac 端要求**：macOS 上运行 [Yosei.app](https://yosei.app)（已验证 v0.9.29）。
 

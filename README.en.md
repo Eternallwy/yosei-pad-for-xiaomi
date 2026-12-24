@@ -2,18 +2,18 @@
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei Pad Icon" />
 </p>
 
-<h1 align="center">Yosei Pad (Android Tablet)</h1>
+<h1 align="center">Yosei Pad for Xiaomi · Immersive Edition</h1>
 
 <p align="center">
   <a href="README.md">简体中文</a> · <b>English</b>
 </p>
 
 <p align="center">
-  Brings the native iOS / iPadOS <b>Yosei</b> remote Mac workspace experience to Android tablets, with full protocol-level compatibility with macOS <code>Yosei.app</code> (v0.9.29).
+  Use your Mac full screen on a Xiaomi tablet. The desktop keeps its proportions when the toolbars or on-screen keyboard appear.
 </p>
 
 <p align="center">
-  <a href="https://github.com/GuangYiDing/yosei-pad/releases/latest"><b>Download Latest Release (v0.9.29-pad.2)</b></a> ·
+  <a href="#installation"><b>Install the immersive edition</b></a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
   <span>arm64-v8a &amp; x86_64</span>
@@ -21,7 +21,17 @@
 
 ---
 
-## Screenshots (Captured on OPPO Pad Mini 2520×1680, Privacy Sanitized)
+Thank you to [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) for open-sourcing **Yosei Pad** and bringing remote Mac access to Android tablets. This fork builds on upstream `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
+
+## What's changed
+
+- **Full screen by default.** Once the desktop appears, the Android status and navigation bars and both app toolbars hide automatically. Swipe from the edge to reveal the system bars temporarily.
+- **Toggle the toolbars.** Tap the desktop with **four fingers** or use the new **Android Back** shortcut. Repeat to hide the toolbars. Back dismisses the on-screen keyboard or session panel first when either is open.
+- **Proportional scaling.** The desktop scales to fit the remaining space and stays centered when the toolbars or keyboard appear. The cursor, touch input and drop targets share the same bounds. Black margins can appear to preserve the aspect ratio.
+
+On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, the landscape desktop measured **2880 × 1800** full screen and **2512 × 1570** with both toolbars visible. Hiding them restored full screen. Both sizes kept the same 16∶10 aspect ratio.
+
+## Upstream screenshots (OPPO Pad Mini, 2520 × 1680)
 
 ### Home, Multi-Device Grid, Built-in Tailscale & Settings
 
@@ -128,9 +138,14 @@
 
 ---
 
-## Download & Installation
+## Installation
 
-Download the signed `YoseiPad-v0.9.29-pad.2-release.apk` (with `SHA256SUMS.txt` checksums) from [GitHub Releases](https://github.com/GuangYiDing/yosei-pad/releases/latest):
+The immersive edition appears as **Yosei 沉浸版** (`app.yosei.pad.immersive`). You can install it alongside the original. Each app keeps its own settings and pairings. On first connection, select your Mac in the immersive edition and enter the pairing code shown on your Mac.
+
+To try the immersive edition, run `gradle :app:assembleDebug` at the root of this fork and install `app/build/outputs/apk/debug/app-debug.apk` on your tablet. See [Building & Verification](#building--verification) for release signing instructions.
+
+[GuangYiDing's releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) provide the upstream APK without this fork's immersive changes.
+
 - **Android Requirements**: Android 10 (API 29) or later, compatible with Android 15/16/17 16 KB page-size devices.
 - **Mac Requirements**: macOS running [Yosei.app](https://yosei.app) (verified with v0.9.29).
 

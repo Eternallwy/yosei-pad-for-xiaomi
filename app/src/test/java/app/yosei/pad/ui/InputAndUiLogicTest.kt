@@ -15,6 +15,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InputAndUiLogicTest {
+    @Test
+    fun desktopFit_preservesFullFrameInLandscapePortraitAndIme() {
+        assertEquals(2880 to 1800, PadUiLogic.fitDesktop(2880, 1800, 1440, 900))
+        assertEquals(2416 to 1510, PadUiLogic.fitDesktop(2880, 1510, 2880, 1800))
+        assertEquals(2512 to 1570, PadUiLogic.fitDesktop(2880, 1570, 2880, 1800))
+        assertEquals(1800 to 1125, PadUiLogic.fitDesktop(1800, 2880, 2880, 1800))
+        assertEquals(1800 to 2880, PadUiLogic.fitDesktop(1800, 2880, 900, 1440))
+        assertEquals(1440 to 900, PadUiLogic.fitDesktop(2880, 900, 2880, 1800))
+        assertEquals(2880 to 1620, PadUiLogic.fitDesktop(2880, 1800, 1920, 1080))
+        assertEquals(0 to 0, PadUiLogic.fitDesktop(2880, 0, 2880, 1800))
+        assertEquals(100 to 80, PadUiLogic.fitDesktop(100, 80, 0, 0))
+    }
+
 
     @Test
     fun trackpadMode_isNotBroken_whenDirectTouchWithMouseEnabled_andNoMouseConnected() {
