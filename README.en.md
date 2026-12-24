@@ -36,7 +36,7 @@ This fork builds on Yosei Pad `v0.9.29-pad.2` and adapts the display and control
 
 On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, the landscape desktop measured **2880 × 1800** full screen and **2512 × 1570** with both toolbars visible. Hiding them restored full screen. Both sizes kept the same 16∶10 aspect ratio.
 
-## Upstream screenshots (OPPO Pad Mini, 2520 × 1680)
+## Upstream screenshots (2520 × 1680)
 
 ### Home, Multi-Device Grid, Built-in Tailscale & Settings
 
