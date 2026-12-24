@@ -13,7 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="#installation"><b>Install the immersive edition</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk"><b>Download the immersive APK</b></a> ·
+  <a href="#installation">Installation</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
   <span>arm64-v8a &amp; x86_64</span>
@@ -140,9 +141,11 @@ On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, th
 
 ## Installation
 
-The immersive edition appears as **Yosei 沉浸版** (`app.yosei.pad.immersive`). You can install it alongside the original. Each app keeps its own settings and pairings. On first connection, select your Mac in the immersive edition and enter the pairing code shown on your Mac.
+**[Download Yosei-Pad-Immersive.apk](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.29-pad.2-immersive.1) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/SHA256SUMS.txt)
 
-To try the immersive edition, run `gradle :app:assembleDebug` at the root of this fork and install `app/build/outputs/apk/debug/app-debug.apk` on your tablet. See [Building & Verification](#building--verification) for release signing instructions.
+Open the downloaded APK on your tablet to install **Yosei 沉浸版**. On first connection, select your Mac and enter the pairing code shown on it.
+
+You can install the immersive edition (`app.yosei.pad.immersive`) alongside the original. Each app keeps its own settings and pairings.
 
 [GuangYiDing's releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) provide the upstream APK without this fork's immersive changes.
 

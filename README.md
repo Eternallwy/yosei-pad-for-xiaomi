@@ -13,7 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="#下载与安装"><b>安装沉浸版</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk"><b>下载沉浸版 APK</b></a> ·
+  <a href="#下载与安装">安装说明</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
   <span>arm64-v8a &amp; x86_64</span>
@@ -140,9 +141,11 @@
 
 ## 下载与安装
 
-**小米平板沉浸版**的应用名为「Yosei 沉浸版」，包名为 `app.yosei.pad.immersive`。可以和原版同时安装，两者各自保存设置和配对信息。首次连接时，请在沉浸版中选择 Mac，输入 Mac 上显示的配对码。
+**[下载 Yosei-Pad-Immersive.apk](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk)** · [版本说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.29-pad.2-immersive.1) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/SHA256SUMS.txt)
 
-要试用沉浸版，请在本仓库根目录运行 `gradle :app:assembleDebug`，将生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到平板。正式签名步骤见[本地构建与校验](#本地构建与校验)。
+在平板上打开下载的 APK 并安装「Yosei 沉浸版」。首次连接时，选择你的 Mac，输入 Mac 上显示的配对码。
+
+沉浸版（`app.yosei.pad.immersive`）可以和原版同时安装，两者各自保存设置和配对信息。
 
 [GuangYiDing 的 Releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) 提供上游原版 APK，不包含本分支的沉浸式修改。
 
