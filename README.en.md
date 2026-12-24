@@ -20,11 +20,15 @@
   <span>arm64-v8a &amp; x86_64</span>
 </p>
 
+<p align="center">
+  <b>On Xiaomi tablets, add “Yosei 沉浸版” to Game Space (游戏空间) after installation.</b>
+</p>
+
 ---
 
-Thank you to [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) for open-sourcing **Yosei Pad** and bringing remote Mac access to Android tablets. This fork builds on upstream `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
-
 ## What's changed
+
+This fork builds on Yosei Pad `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
 
 - **Full screen by default.** Once the desktop appears, the Android status and navigation bars and both app toolbars hide automatically. Swipe from the edge to reveal the system bars temporarily.
 - **Toggle the toolbars.** Tap the desktop with **four fingers** or use the new **Android Back** shortcut. Repeat to hide the toolbars. Back dismisses the on-screen keyboard or session panel first when either is open.
@@ -143,7 +147,9 @@ On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, th
 
 **[Download Yosei-Pad-Immersive.apk](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.29-pad.2-immersive.1) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/SHA256SUMS.txt)
 
-Open the downloaded APK on your tablet to install **Yosei 沉浸版**. On first connection, select your Mac and enter the pairing code shown on it.
+1. Open the downloaded APK on your tablet to install **Yosei 沉浸版**.
+2. **On Xiaomi tablets, open Game Space (游戏空间) and add “Yosei 沉浸版” to the app list.**
+3. Open **Yosei 沉浸版** and select your Mac. The first time you connect, enter the pairing code shown on your Mac.
 
 You can install the immersive edition (`app.yosei.pad.immersive`) alongside the original. Each app keeps its own settings and pairings.
 
@@ -196,3 +202,9 @@ gradle :app:assembleRelease
 - `tsnet-android/` — Go `tailscale.com/tsnet` c-shared bridge and JNI glue layer
 
 See [AGENTS.md](AGENTS.md) for full engineering standards and mandatory project invariants.
+
+---
+
+## Acknowledgments
+
+Thank you to [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) for open-sourcing **Yosei Pad** and bringing remote Mac access to Android tablets.

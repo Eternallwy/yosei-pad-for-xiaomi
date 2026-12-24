@@ -20,11 +20,15 @@
   <span>arm64-v8a &amp; x86_64</span>
 </p>
 
+<p align="center">
+  <b>在小米平板上安装后，请将「Yosei 沉浸版」加入「游戏空间」。</b>
+</p>
+
 ---
 
-感谢 **Yosei Pad** 的作者 [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) 开源这个项目，让我们能在 Android 平板上远程操作 Mac。本分支基于上游 `v0.9.29-pad.2`，针对小米平板优化了全屏显示和触控操作。
-
 ## 沉浸版改了什么
+
+本分支基于 Yosei Pad `v0.9.29-pad.2`，针对小米平板优化了全屏显示和触控操作。
 
 - **进入桌面后默认全屏**，自动隐藏 Android 状态栏、导航栏和应用的上下工具栏。从屏幕边缘滑动可以临时唤出系统栏。
 - **四指轻点画面**即可显示或收起上下工具栏。沉浸版也支持用 **Android 返回键或返回手势**切换工具栏。软键盘或会话面板打开时，返回操作会优先关闭它们。
@@ -143,7 +147,9 @@
 
 **[下载 Yosei-Pad-Immersive.apk](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk)** · [版本说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.29-pad.2-immersive.1) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/SHA256SUMS.txt)
 
-在平板上打开下载的 APK 并安装「Yosei 沉浸版」。首次连接时，选择你的 Mac，输入 Mac 上显示的配对码。
+1. 在平板上打开下载的 APK，安装「Yosei 沉浸版」。
+2. **小米平板用户需要打开「游戏空间」，将「Yosei 沉浸版」添加到应用列表。**
+3. 打开「Yosei 沉浸版」，选择你的 Mac。首次连接时，输入 Mac 上显示的配对码。
 
 沉浸版（`app.yosei.pad.immersive`）可以和原版同时安装，两者各自保存设置和配对信息。
 
@@ -201,5 +207,6 @@ gradle :app:assembleRelease
 
 ## 致谢与社区
 
+- 感谢 **Yosei Pad** 的作者 [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) 开源这个项目，让我们能在 Android 平板上远程操作 Mac。
 - **Yosei 原作**：感谢 [Yosei.app](https://yosei.app) 作者 Tomas Truben 创造了如此出色的 macOS 虚拟工作空间体验，推荐 iOS / iPadOS 用户购买官方正版支持原作者。
 - **社区交流**：欢迎在 [LINUX DO](https://linux.do) 社区与大家一起交流反馈与使用体验。
