@@ -64,6 +64,10 @@ object YoseiWire {
             "keysSwitch/1,lowData/1,mainDisplay/1,media/1,pad/1,pan/1," +
             "screenEdge/1,screenEdgeState/1,screenEdgeToggle/1,spaces/1,unlock/1,windows/1"
 
+    // Keep the 0.9.29 comma-separated entries intact. The 0.9.32 desktop
+    // receiver looks for an exact, space-delimited token in Control.knows.
+    private const val UDP_VIDEO_CAPABILITIES = "$FULL_CAPABILITIES, udpStaleDrop"
+
     private val sbTL = ThreadLocal.withInitial { StringBuilder(160) }
 
     fun readFrame(input: DataInputStream): ByteArray {
@@ -621,7 +625,11 @@ object YoseiWire {
         put("muted", !audioEnabled)
         put("udp", if (udpEnabled) 1 else 0)
         put("v", WIRE_VERSION.toInt())
-        put("knows", FULL_CAPABILITIES)
+        put("knows", if (udpEnabled && sessionMode == SessionMode.DESKTOP) {
+            UDP_VIDEO_CAPABILITIES
+        } else {
+            FULL_CAPABILITIES
+        })
     }
 
     fun buildCanvasControl(

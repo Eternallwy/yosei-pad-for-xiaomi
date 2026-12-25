@@ -877,8 +877,8 @@ private fun SettingsMainContent(
     }
 
     // §8.17 关于与开源仓库
-    if (matches("关于", "开源", "仓库", "源码", "github", "repo", "about", "source", "yosei-pad")) {
-        val repoUrl = "https://github.com/GuangYiDing/yosei-pad"
+    val repoUrl = "https://github.com/Eternallwy/yosei-pad-for-xiaomi"
+    if (matches("关于", "开源", "仓库", "源码", "github", "repo", "about", "source", repoUrl)) {
         SettingsGroup(
             header = if (isZh) "关于" else "About"
         ) {
@@ -917,11 +917,11 @@ private fun SettingsMainContent(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "github.com/GuangYiDing/yosei-pad",
+                        text = repoUrl.removePrefix("https://"),
                         color = palette.textSecondary,
                         fontSize = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }

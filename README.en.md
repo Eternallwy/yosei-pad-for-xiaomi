@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk"><b>Download the immersive APK</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk"><b>Download the immersive APK (0.9.32 test2)</b></a> ·
   <a href="#installation">Installation</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
@@ -30,6 +30,8 @@
 
 This fork builds on Yosei Pad `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
 
+- **Support for Yosei 0.9.32 and 0.9.29 on Mac.** With UDP enabled, the client drops stale video frames and waits for a fresh keyframe before switching between TCP and UDP. The desktop toolbar shows which transport is carrying the video.
+- **Settings → About** now opens this fork on GitHub.
 - **Full screen by default.** Once the desktop appears, the Android status and navigation bars and both app toolbars hide automatically. Swipe from the edge to reveal the system bars temporarily.
 - **Toggle the toolbars.** Tap the desktop with **four fingers** or use the new **Android Back** shortcut. Repeat to hide the toolbars. Back dismisses the on-screen keyboard or session panel first when either is open.
 - **Proportional scaling.** The desktop scales to fit the remaining space and stays centered when the toolbars or keyboard appear. The cursor, touch input and drop targets share the same bounds. Black margins can appear to preserve the aspect ratio.
@@ -145,7 +147,9 @@ On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, th
 
 ## Installation
 
-**[Download Yosei-Pad-Immersive.apk](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/Yosei-Pad-Immersive.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.29-pad.2-immersive.1) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.29-pad.2-immersive.1/SHA256SUMS.txt)
+**[Download the immersive APK (0.9.32 test2)](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk)** · [Pre-release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2-test2) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/SHA256SUMS.txt)
+
+**Install over the previous release from this repository to keep your pairings and settings.** We verified the upgrade on a Xiaomi Pad 6 Pro running Android 15. Android 13 and later use the new `CN=Eternallwy` certificate. Android 10–12L continue to use the previous certificate.
 
 1. Open the downloaded APK on your tablet to install **Yosei 沉浸版**.
 2. **On Xiaomi tablets, open Game Space (游戏空间) and add “Yosei 沉浸版” to the app list.**
@@ -156,7 +160,7 @@ You can install the immersive edition (`app.yosei.pad.immersive`) alongside the 
 [GuangYiDing's releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) provide the upstream APK without this fork's immersive changes.
 
 - **Android Requirements**: Android 10 (API 29) or later, compatible with Android 15/16/17 16 KB page-size devices.
-- **Mac Requirements**: macOS running [Yosei.app](https://yosei.app) (verified with v0.9.29).
+- **Mac Requirements**: macOS running [Yosei.app](https://yosei.app) `0.9.29` or `0.9.32`.
 
 ---
 

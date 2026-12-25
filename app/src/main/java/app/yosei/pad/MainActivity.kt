@@ -73,6 +73,7 @@ import app.yosei.pad.protocol.MacPreviewStore
 import app.yosei.pad.protocol.SessionMediaCallbacks
 import app.yosei.pad.protocol.SessionMode
 import app.yosei.pad.protocol.SessionState
+import app.yosei.pad.protocol.VideoPath
 import app.yosei.pad.protocol.YoseiSession
 import app.yosei.pad.protocol.YoseiWire
 import app.yosei.pad.tailnet.BuiltInTailnetManager
@@ -335,6 +336,7 @@ class MainActivity : ComponentActivity() {
                 val discovered by macDiscovery.discovered.collectAsState()
                 val sessionState by session.state.collectAsState()
                 val udpActive by session.udpActive.collectAsState()
+                val videoPath by session.videoPath.collectAsState()
                 val macApps by session.macApps.collectAsState()
                 val macWindows by session.macWindows.collectAsState()
                 val edgeState by session.edgeState.collectAsState()
@@ -711,7 +713,7 @@ class MainActivity : ComponentActivity() {
                                     RemoteDesktopScreen(
                                         connected = s,
                                         videoStatsFlow = videoDecoder.stats,
-                                        udpActive = udpActive,
+                                        udpActive = videoPath == VideoPath.UDP,
                                         logicalWidth = logicalW,
                                         logicalHeight = logicalH,
                                         cursorStateFlow = session.cursor,
@@ -1440,7 +1442,7 @@ class MainActivity : ComponentActivity() {
             appendLine("Session State: ${st::class.simpleName}")
             if (st is SessionState.Connected) {
                 appendLine("Connected Mac: ${st.macName} (macOS ${st.macOSVersion}, Yosei ${st.appVersion})")
-                appendLine("Transport: ${if (session.udpActive.value) "UDP 7703" else "TCP 7700"}, RTT=${st.rttMs}ms")
+                appendLine("Video: ${session.videoPath.value ?: "pending"}, UDP channel active=${session.udpActive.value}, RTT=${st.rttMs}ms")
             }
             appendLine("Video Decoder: ${stats.width}x${stats.height}, ${stats.fps} fps, frames=${stats.framesDecoded}")
             appendLine("Preferences: touch=${preferences.touchMode}, beside=${preferences.besideMode}, udp=${preferences.udpEnabled}, audio=${preferences.audioDestination}")

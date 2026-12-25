@@ -37,7 +37,6 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class YoseiUdpTransport(
     private val scope: CoroutineScope,
-    private val onVideoParamSets: (List<ByteArray>) -> Unit,
     private val onVideoFrame: (YoseiWire.DecodedVideoFrame) -> Unit,
     private val onAudioPacket: (YoseiWire.DecodedAudioPacket) -> Unit,
     private val onKeyframeNeeded: (() -> Unit)? = null
@@ -159,7 +158,7 @@ class YoseiUdpTransport(
                     recvJob = startReceiveLoop(sock, c, myGen)
                     keepaliveJob = startKeepaliveLoop(myGen)
                 }
-                Log.i(TAG, "UDP transport started toward $host:$udpPort (token=$sessionToken)")
+                Log.i(TAG, "UDP transport started (downlinkProof=$downlinkProof)")
             } catch (e: Exception) {
                 try { createdSock?.close() } catch (_: Exception) {}
                 if (transportGen.get() == myGen) {
@@ -427,6 +426,7 @@ class YoseiUdpTransport(
                 // CRITICAL: Reset pkt.length before every receive() so a small packet never truncates larger video chunks!
                 pkt.length = wireBuf.size
                 sock.receive(pkt)
+                if (transportGen.get() != gen) break
                 val plainLen = c.openInto(wireBuf, pkt.length, plainBuf)
                 if (plainLen < 2 || plainBuf[0] != MAGIC_V) continue
                 val nowNs = System.nanoTime()
@@ -502,10 +502,8 @@ class YoseiUdpTransport(
                 for (req in result.extraNacks) {
                     sendNack(req.frameId, req.missing)
                 }
-                if (result.inlineParamSets.isNotEmpty() && udpVideoFramesAssembled == 0L) {
-                    Log.i(TAG, "UDP inline HEVC param sets ready with frame id=${result.frameId} (${result.inlineParamSets.size} NALs)")
-                    onVideoParamSets(result.inlineParamSets)
-                }
+                // Keep SPS/PPS bound to the frame until it passes the TCP/UDP
+                // ordering check. A late UDP probe must never reconfigure HEVC.
                 deliverCompletedVideoFrame(result.frameId, result.chunkCount, result.frame)
                 for (extra in result.additionalFrames) {
                     deliverCompletedVideoFrame(extra.frameId, extra.chunkCount, extra.frame)
@@ -843,6 +841,7 @@ internal class VideoFrameReassembler(
     private var activeCount = 0
     private var hasDeliveredFrame = false
     private var highestDeliveredFrameId = 0
+    private var newestSendMicros = 0L
     private var awaitingKeyframe = false
     private var gapStartMicros = 0L
     private var lastKeyframeSignalMicros = 0L
@@ -852,6 +851,7 @@ internal class VideoFrameReassembler(
         clearSlots()
         hasDeliveredFrame = false
         highestDeliveredFrameId = 0
+        newestSendMicros = 0L
         awaitingKeyframe = false
         gapStartMicros = 0L
         lastKeyframeSignalMicros = 0L
@@ -881,6 +881,10 @@ internal class VideoFrameReassembler(
         val isKey = (flags and 0x01) != 0
         val isCalmLane = (frameId and Int.MIN_VALUE) != 0
 
+        // udpStaleDrop: compare stamps from the same Mac, never wall clocks
+        // across devices. Do this before a late IDR can look like an encoder
+        // restart. Old senders can omit the stamp or reuse it for several frames.
+        if (isStale(sendMicros)) return Result.Ignored
         if (!isCalmLane && hasDeliveredFrame) {
             val delta = frameId - highestDeliveredFrameId
             if (delta <= 0) {
@@ -895,6 +899,22 @@ internal class VideoFrameReassembler(
                 } else {
                     return Result.Ignored
                 }
+            }
+        }
+
+        // Reused IDs must not mix chunks from two different pictures. A newer
+        // keyframe can replace an interrupted picture after encoder restart.
+        val existingIndex = findSlotIndex(frameId)
+        if (existingIndex >= 0) {
+            val existing = slotAssemblies[existingIndex]!!
+            if (existing.ptsMicros != ptsMicros || existing.chunkCount != chunkCount || existing.isKeyframe != isKey) {
+                if (!isKey || sendMicros <= existing.sendMicros) return Result.Ignored
+                removeSlot(existingIndex)
+            } else if (existing.isCompleted) {
+                return Result.Ignored
+            } else if (isStale(existing.sendMicros)) {
+                removeSlot(existingIndex)
+                return Result.Ignored
             }
         }
 
@@ -951,6 +971,7 @@ internal class VideoFrameReassembler(
                 hvccData = hvcc,
                 paramSets = extractedParamSets
             )
+            if (!isCalmLane) newestSendMicros = maxOf(newestSendMicros, sendMicros)
             if (isCalmLane) {
                 return Result.Complete(
                     frameId = frameId,
@@ -1010,6 +1031,7 @@ internal class VideoFrameReassembler(
             if (canDeliverNow) {
                 val frame = assembly.finalizeFrame()
                 removeSlot(slotIdx)
+                newestSendMicros = maxOf(newestSendMicros, frame.sendMicros)
                 if (isKey) {
                     pruneStrictlyOlderThan(frameId)
                     awaitingKeyframe = false
@@ -1265,22 +1287,25 @@ internal class VideoFrameReassembler(
         return nacks ?: emptyList()
     }
 
+    private fun isStale(sendMicros: Long) = sendMicros > 0L && sendMicros < newestSendMicros
+
     private fun drainConsecutiveReadyFrames(): List<ReadyFrame> {
         if (activeCount == 0) return emptyList()
         var out: ArrayList<ReadyFrame>? = null
         while (activeCount > 0) {
             val nextId = highestDeliveredFrameId + 1
-            var foundIdx = -1
-            for (i in 0 until maxInFlightAssemblies) {
-                if (slotUsed[i] && slotIds[i] == nextId) {
-                    foundIdx = i
-                    break
-                }
-            }
+            val foundIdx = findSlotIndex(nextId)
             if (foundIdx < 0) break
             val asm = slotAssemblies[foundIdx] ?: break
             val ready = asm.completedFrame ?: break
             removeSlot(foundIdx)
+            if (isStale(ready.sendMicros)) {
+                // A buffered frame from before a reset cannot bridge a gap.
+                clearNonKeyframeSlots()
+                awaitingKeyframe = true
+                break
+            }
+            newestSendMicros = maxOf(newestSendMicros, ready.sendMicros)
             highestDeliveredFrameId = nextId
             if (out == null) out = ArrayList(2)
             out.add(ReadyFrame(nextId, asm.chunkCount, asm.inlineParamSets, ready))
@@ -1331,12 +1356,16 @@ internal class VideoFrameReassembler(
         return false
     }
 
-    private fun findSlotAssembly(frameId: Int): FrameAssembly? {
+    private fun findSlotIndex(frameId: Int): Int {
+        if (activeCount == 0) return -1
         for (i in 0 until maxInFlightAssemblies) {
-            if (slotUsed[i] && slotIds[i] == frameId) return slotAssemblies[i]
+            if (slotUsed[i] && slotIds[i] == frameId) return i
         }
-        return null
+        return -1
     }
+
+    private fun findSlotAssembly(frameId: Int): FrameAssembly? =
+        slotAssemblies.getOrNull(findSlotIndex(frameId))
 
     private fun isLargeActivelyPacing(asm: FrameAssembly?, nowMicros: Long): Boolean {
         if (asm == null || asm.isCompleted) return false

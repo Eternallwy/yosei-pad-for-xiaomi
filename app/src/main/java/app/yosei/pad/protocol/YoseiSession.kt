@@ -254,10 +254,10 @@ class YoseiSession(
     @Volatile private var activeTcpBridgePort: Int = -1
     @Volatile private var activeUdpBridgePort: Int = -1
     @Volatile private var activeIsTailscale: Boolean = false
-    @Volatile private var receivedAnyKeyframe: Boolean = false
-    @Volatile private var lastKeyframeAskMs: Long = 0L
-    @Volatile private var activeVideoTransport: Int = VIDEO_TRANSPORT_NONE
     private val videoDispatchLock = Any()
+    private val videoGate = VideoFrameGate()
+    internal val videoPath = videoGate.path
+    private var lastKeyframeAskMs = 0L
 
     @Volatile private var peerTakesClipboardChunks: Boolean = true
     private val clipboardTransfer = ClipboardTransferEngine(
@@ -267,8 +267,7 @@ class YoseiSession(
 
     private val udpTransport = YoseiUdpTransport(
         scope = scope,
-        onVideoParamSets = { sets -> callbacks.onVideoParamSets(sets) },
-        onVideoFrame = { frame -> dispatchVideoFrame(VIDEO_TRANSPORT_UDP, frame) },
+        onVideoFrame = { frame -> dispatchVideoFrame(VideoPath.UDP, frame) },
         onAudioPacket = { pkt -> callbacks.onAudioPacket(pkt) },
         onKeyframeNeeded = { requestKeyframe() }
     )
@@ -324,9 +323,6 @@ class YoseiSession(
         activeCPace = null
         splitResult = null
         pairingAttempt = 1
-        receivedAnyKeyframe = false
-        lastKeyframeAskMs = 0L
-        activeVideoTransport = VIDEO_TRANSPORT_NONE
         padEnabledOnHost = false
         activeIsTailscale = BuiltInTailnetManager.isTailscaleAddress(host)
         _usingBuiltInTailnet.value = false
@@ -980,7 +976,7 @@ class YoseiSession(
                     } else {
                         frame
                     }
-                    dispatchVideoFrame(VIDEO_TRANSPORT_TCP, bound)
+                    dispatchVideoFrame(VideoPath.TCP, bound)
                 }
             }
             YoseiWire.TAG_AUDIO_PACKET -> {
@@ -1172,7 +1168,7 @@ class YoseiSession(
         }
         when (val t = json.optString("t", "")) {
             "hostInfo" -> {
-                Log.i(TAG, "Control hostInfo: $json")
+                Log.i(TAG, "Host version=${json.optString("appVersion")}, UDP port=${json.optInt("udp", 0)}")
                 val cur = _state.value
                 if (cur is SessionState.Connected) {
                     _state.value = cur.copy(
@@ -1190,7 +1186,6 @@ class YoseiSession(
                 }
             }
             "udp" -> {
-                Log.i(TAG, "Control udp: $json")
                 // Mac Yosei sends: {"t":"udp","kind":"downlink/1","t0":<uint32 sessionToken>,"code":<udpPort 7703>}
                 val udpPort = json.optInt("code", 0).takeIf { it > 0 }
                     ?: json.optInt("udp", YoseiUdpTransport.DEFAULT_UDP_PORT)
@@ -1200,6 +1195,7 @@ class YoseiSession(
                     json.optInt("code", 0)
                 }
                 val downlinkProof = json.optString("kind", "").startsWith("downlink/")
+                Log.i(TAG, "UDP offer: port=$udpPort downlinkProof=$downlinkProof")
                 val split = splitResult
                 val cfg = currentDisplayConfig
                 if (udpPort > 0 && split != null && cfg?.udpEnabled == true) {
@@ -1904,6 +1900,10 @@ class YoseiSession(
             queueToWake.offer(POISON_PILL)
         }
         udpTransport.stop()
+        synchronized(videoDispatchLock) {
+            videoGate.reset()
+            lastKeyframeAskMs = 0L
+        }
         val tm = tailnetManager
         if (udpBridgeToClose > 0) {
             tm?.closeUdpBridge(udpBridgeToClose)
@@ -1922,51 +1922,35 @@ class YoseiSession(
         }
     }
 
-    private fun dispatchVideoFrame(source: Int, frame: YoseiWire.DecodedVideoFrame) {
+    private fun dispatchVideoFrame(source: VideoPath, frame: YoseiWire.DecodedVideoFrame) {
         var askKeyframe = false
-        val deliver = synchronized(videoDispatchLock) {
-            val prev = activeVideoTransport
-            if (prev != VIDEO_TRANSPORT_NONE && prev != source) {
-                if (!frame.keyframe) {
-                    // Never mix P-frames across a TCP <-> UDP video transport switch; wait for keyframe.
-                    return@synchronized false
+        synchronized(videoDispatchLock) {
+            val prev = videoPath.value
+            if (videoGate.accept(source, frame)) {
+                if (prev != source) {
+                    Log.i(TAG, "Video transport: $source on keyframe")
+                    if (prev == VideoPath.UDP && source == VideoPath.TCP) {
+                        udpTransport.resetVideoReassembler()
+                    }
                 }
-                Log.i(
-                    TAG,
-                    "Video transport switched ${if (prev == VIDEO_TRANSPORT_TCP) "TCP" else "UDP"} -> ${if (source == VIDEO_TRANSPORT_TCP) "TCP" else "UDP"} on keyframe"
-                )
-                activeVideoTransport = source
-                if (source == VIDEO_TRANSPORT_TCP) {
-                    udpTransport.resetVideoReassembler()
-                }
-            } else if (prev == VIDEO_TRANSPORT_NONE) {
-                activeVideoTransport = source
-            }
-
-            if (frame.keyframe) {
-                receivedAnyKeyframe = true
-            } else if (!receivedAnyKeyframe) {
+                // This just enqueues decoder input. Keep its order consistent
+                // with the gate even when both receive threads deliver at once.
+                callbacks.onVideoFrame(frame)
+            } else if (!frame.keyframe && (prev == null || (prev == VideoPath.TCP && source == VideoPath.UDP))) {
                 val now = System.currentTimeMillis()
                 if (now - lastKeyframeAskMs > 800L) {
                     lastKeyframeAskMs = now
                     askKeyframe = true
                 }
             }
-            true
         }
         if (askKeyframe) {
             requestKeyframe()
-        }
-        if (deliver) {
-            callbacks.onVideoFrame(frame)
         }
     }
 
     companion object {
         private const val TAG = "YoseiSession"
-        private const val VIDEO_TRANSPORT_NONE = 0
-        private const val VIDEO_TRANSPORT_TCP = 1
-        private const val VIDEO_TRANSPORT_UDP = 2
         private val POISON_PILL = ByteArray(0)
     }
 }

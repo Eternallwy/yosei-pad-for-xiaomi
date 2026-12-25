@@ -557,7 +557,6 @@ class UdpTransportAndCipherTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val transport = YoseiUdpTransport(
             scope = scope,
-            onVideoParamSets = {},
             onVideoFrame = {},
             onAudioPacket = {}
         )
