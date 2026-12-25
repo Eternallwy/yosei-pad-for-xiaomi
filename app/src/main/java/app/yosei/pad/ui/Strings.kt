@@ -1,5 +1,7 @@
 package app.yosei.pad.ui
 
+internal const val APP_TITLE = "Yosei-Mi"
+
 enum class AppLanguage { ZH, EN }
 
 /**
@@ -119,7 +121,7 @@ data class YoseiStrings(
 
 fun yoseiStrings(lang: AppLanguage): YoseiStrings = when (lang) {
     AppLanguage.ZH -> YoseiStrings(
-        appTitle = "Yosei Pad",
+        appTitle = APP_TITLE,
         appSubtitle = "让 Android 平板成为你的 Mac 原生随行屏与操控台",
         encryptedBadge = "端对端加密",
         nearbyMacs = "附近的 Mac",
@@ -135,7 +137,7 @@ fun yoseiStrings(lang: AppLanguage): YoseiStrings = when (lang) {
         ipPlaceholder = "例如 192.168.1.20 或 10.0.2.2",
         portLabel = "端口",
         connectBtn = "连接",
-        preferencesTitle = "Yosei 偏好设置",
+        preferencesTitle = "$APP_TITLE 偏好设置",
         themeLabel = "氛围主题",
         themeOchre = "赭石 Ochre",
         themeTide = "潮汐 Tide",
@@ -229,7 +231,7 @@ fun yoseiStrings(lang: AppLanguage): YoseiStrings = when (lang) {
     )
 
     AppLanguage.EN -> YoseiStrings(
-        appTitle = "Yosei Pad",
+        appTitle = APP_TITLE,
         appSubtitle = "Native companion screen & Mac deck for Android tablets",
         encryptedBadge = "End-to-End Encrypted",
         nearbyMacs = "Nearby Macs",
@@ -245,7 +247,7 @@ fun yoseiStrings(lang: AppLanguage): YoseiStrings = when (lang) {
         ipPlaceholder = "e.g. 192.168.1.20 or 10.0.2.2",
         portLabel = "Port",
         connectBtn = "Connect",
-        preferencesTitle = "Yosei Preferences",
+        preferencesTitle = "$APP_TITLE Preferences",
         themeLabel = "Atmosphere Theme",
         themeOchre = "Ochre",
         themeTide = "Tide",

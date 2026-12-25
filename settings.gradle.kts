@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "YoseiPad"
+rootProject.name = "Yosei-Mi"
 include(":app")

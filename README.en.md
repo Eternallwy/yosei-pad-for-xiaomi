@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei Pad Icon" />
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei-Mi" />
 </p>
 
-<h1 align="center">Yosei Pad for Xiaomi · Immersive Edition</h1>
+<h1 align="center">Yosei-Mi</h1>
 
 <p align="center">
   <a href="README.md">简体中文</a> · <b>English</b>
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk"><b>Download the immersive APK (0.9.32 test2)</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk"><b>Download Yosei-Mi 0.9.32 APK</b></a> ·
   <a href="#installation">Installation</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <b>On Xiaomi tablets, add “Yosei 沉浸版” to Game Space (游戏空间) after installation.</b>
+  <b>On Xiaomi tablets, add “Yosei-Mi” to Game Space (游戏空间) after installation.</b>
 </p>
 
 ---
@@ -147,15 +147,15 @@ On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, th
 
 ## Installation
 
-**[Download the immersive APK (0.9.32 test2)](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk)** · [Pre-release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2-test2) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/SHA256SUMS.txt)
+**[Download Yosei-Mi 0.9.32 APK](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk.sha256)
 
-**Install over the previous release from this repository to keep your pairings and settings.** We verified the upgrade on a Xiaomi Pad 6 Pro running Android 15. Android 13 and later use the new `CN=Eternallwy` certificate. Android 10–12L continue to use the previous certificate.
+**Disconnect any active session, then install over the previous release or test build from this repository to keep your pairings and settings.** Android 13 and later use the new `CN=Eternallwy` certificate. Android 10–12L continue to use the previous certificate.
 
-1. Open the downloaded APK on your tablet to install **Yosei 沉浸版**.
-2. **On Xiaomi tablets, open Game Space (游戏空间) and add “Yosei 沉浸版” to the app list.**
-3. Open **Yosei 沉浸版** and select your Mac. The first time you connect, enter the pairing code shown on your Mac.
+1. Open the downloaded APK on your tablet to install **Yosei-Mi**.
+2. **On Xiaomi tablets, open Game Space (游戏空间) and add “Yosei-Mi” to the app list.**
+3. Open **Yosei-Mi** and select your Mac. The first time you connect, enter the pairing code shown on your Mac.
 
-You can install the immersive edition (`app.yosei.pad.immersive`) alongside the original. Each app keeps its own settings and pairings.
+You can install Yosei-Mi (`app.yosei.pad.immersive`) alongside the original. Each app keeps its own settings and pairings.
 
 [GuangYiDing's releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) provide the upstream APK without this fork's immersive changes.
 

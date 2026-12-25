@@ -529,7 +529,7 @@ private fun SettingsMainContent(
     if (matches("预览", "保留会话", "25", "preview", "keep session")) {
         SettingsGroup(
             header = null,
-            footer = if (isZh) "在「电脑」屏幕上按你离开时的样子显示每台 Mac。离开 Yosei 后，会话会等待最多 ${preferences.keepSessionSeconds} 秒让你回来；智能体在 Mac 上工作时会话会保持。" else "Shows each Mac's last screen on Computers. Sessions stay alive for up to ${preferences.keepSessionSeconds}s in background, or indefinitely while an Agent works."
+            footer = if (isZh) "在「电脑」屏幕上按你离开时的样子显示每台 Mac。离开 $APP_TITLE 后，会话会等待最多 ${preferences.keepSessionSeconds} 秒让你回来；智能体在 Mac 上工作时会话会保持。" else "Shows each Mac's last screen on Computers. Sessions stay alive for up to ${preferences.keepSessionSeconds}s in background, or indefinitely while an Agent works."
         ) {
             SettingsToggleRow(
                 title = if (isZh) "显示 Mac 预览" else "Show Mac Preview",
@@ -743,7 +743,7 @@ private fun SettingsMainContent(
     if (matches("剪贴板", "粘贴", "图片", "clipboard", "paste", "image")) {
         SettingsGroup(
             header = if (isZh) "剪贴板" else "Clipboard",
-            footer = if (isZh) "支持在 Mac 与平板间双向同步文字与图片。切回 Yosei Pad 时会自动把平板刚拷贝的文字或图片同步到 Mac；也可随时轻点顶部粘贴按钮或按 ⌘V。" else "Syncs text and images bidirectionally between Mac and tablet. Returning to Yosei Pad automatically pushes newly copied tablet text or images to Mac, or tap Paste / ⌘V anytime."
+            footer = if (isZh) "支持在 Mac 与平板间双向同步文字与图片。切回 $APP_TITLE 时会自动把平板刚拷贝的文字或图片同步到 Mac；也可随时轻点顶部粘贴按钮或按 ⌘V。" else "Syncs text and images bidirectionally between Mac and tablet. Returning to $APP_TITLE automatically pushes newly copied tablet text or images to Mac, or tap Paste / ⌘V anytime."
         ) {
             SettingsToggleRow(
                 title = if (isZh) "双向剪贴板同步（文字与图片）" else "Shared Clipboard (Text & Images)",
@@ -1543,7 +1543,7 @@ private fun BuiltInTailnetPage(
 
     SettingsGroup(
         header = if (isZh) "免安装内置 Tailscale (tsnet)" else "Install-Free Built-in Tailscale (tsnet)",
-        footer = if (isZh) "无需在 Android 平板上安装独立 Tailscale App，也不占用系统 VPN 槽位。登录同一个 Tailscale 账号后，外出时自动经加密 WireGuard / UDP 7703 直连家里的 Mac。" else "Runs completely inside Yosei Pad without installing the Tailscale app or occupying Android's system VPN slot."
+        footer = if (isZh) "无需在 Android 平板上安装独立 Tailscale App，也不占用系统 VPN 槽位。登录同一个 Tailscale 账号后，外出时自动经加密 WireGuard / UDP 7703 直连家里的 Mac。" else "Runs completely inside $APP_TITLE without installing the Tailscale app or occupying Android's system VPN slot."
     ) {
         Column(
             modifier = Modifier
@@ -1796,7 +1796,7 @@ private fun BluetoothMouseGuidePage(isZh: Boolean) {
             (if (isZh) "配对鼠标" else "Pair Your Mouse") to
                 (if (isZh) "在 Android 平板「系统设置」›「蓝牙」中配对任意蓝牙鼠标或触控板。" else "Pair any Bluetooth mouse or trackpad in Android Settings › Bluetooth."),
             (if (isZh) "原生右键、中键与滚轮" else "Native Right-Click, Middle-Click & Scroll") to
-                (if (isZh) "Yosei Pad 直接透传 Android 鼠标悬停坐标、左/右/中键点按与高精度平滑滚轮到 macOS。" else "Yosei Pad forwards hover coordinates, primary/secondary/middle clicks, and smooth scroll directly to macOS."),
+                (if (isZh) "$APP_TITLE 直接透传 Android 鼠标悬停坐标、左/右/中键点按与高精度平滑滚轮到 macOS。" else "$APP_TITLE forwards hover coordinates, primary/secondary/middle clicks, and smooth scroll directly to macOS."),
             (if (isZh) "外接硬件键盘快捷键" else "Hardware Keyboard Shortcuts") to
                 (if (isZh) "支持 ⌘/⌥/⌃/⇧ 完整映射；按 ⌃⌥⌘C 可快速显示或隐藏顶部控制条，按 ⌃⌥⌘D 触发 Mac 听写。" else "Full ⌘/⌥/⌃/⇧ mapping; press ⌃⌥⌘C to toggle controls and ⌃⌥⌘D for Mac dictation.")
         )
@@ -1849,7 +1849,7 @@ private fun ScreensLearnMorePage(isZh: Boolean) {
             (if (isZh) "在 Mac 旁边" else "Beside Your Mac") to
                 (if (isZh) "将 Android 平板作为 Mac 的一块独立 Retina 扩展副屏，可直接把窗口拖移到平板或一键「将窗口带到这里」。" else "Uses your Android tablet as a Retina sidecar display beside your Mac."),
             (if (isZh) "横竖屏自动重排" else "Automatic Rotation Reflow") to
-                (if (isZh) "旋转平板或分屏调整窗口大小时，Yosei 会自动向 Mac 发送 canvas 尺寸更新，实时适配 Mac 虚拟显示器比例。" else "Rotating your tablet automatically sends a canvas update so macOS reflows cleanly.")
+                (if (isZh) "旋转平板或分屏调整窗口大小时， $APP_TITLE 会自动向 Mac 发送 canvas 尺寸更新，实时适配 Mac 虚拟显示器比例。" else "Rotating your tablet automatically sends a canvas update so macOS reflows cleanly.")
         )
         items.forEachIndexed { idx, (t, d) ->
             if (idx > 0) SettingsDivider()

@@ -307,7 +307,7 @@ fun HomeScreen(
                         text = if (cards.size >= 2) {
                             if (isZh) "$onlineCount 在线 · 共 ${cards.size} 台" else "$onlineCount online · ${cards.size} Macs"
                         } else {
-                            "Yosei Pad"
+                            LocalYoseiStrings.current.appTitle
                         },
                         color = palette.textSecondary,
                         fontSize = 13.sp,
@@ -625,7 +625,7 @@ private fun HomeLargeTitleHeader(
             text = if (totalCount >= 2) {
                 if (isZh) "$onlineCount 在线 · 共 $totalCount 台" else "$onlineCount online · $totalCount Macs"
             } else {
-                "Yosei Pad"
+                LocalYoseiStrings.current.appTitle
             },
             color = palette.textSecondary,
             fontSize = 14.sp,

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei Pad Icon" />
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="112" height="112" alt="Yosei-Mi" />
 </p>
 
-<h1 align="center">Yosei Pad for Xiaomi · 小米平板沉浸版</h1>
+<h1 align="center">Yosei-Mi</h1>
 
 <p align="center">
   <b>简体中文</b> · <a href="README.en.md">English</a>
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk"><b>下载沉浸版 APK（0.9.32 test2）</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk"><b>下载 Yosei-Mi 0.9.32 正式版 APK</b></a> ·
   <a href="#下载与安装">安装说明</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
@@ -21,19 +21,19 @@
 </p>
 
 <p align="center">
-  <b>在小米平板上安装后，请将「Yosei 沉浸版」加入「游戏空间」。</b>
+  <b>在小米平板上安装后，请将「Yosei-Mi」加入「游戏空间」。</b>
 </p>
 
 ---
 
-## 沉浸版改了什么
+## Yosei-Mi 的改动
 
 本分支基于 Yosei Pad `v0.9.29-pad.2`，针对小米平板优化了全屏显示和触控操作。
 
 - **适配 Mac 端 Yosei 0.9.32，保留 0.9.29 兼容性**。开启 UDP 后，客户端会丢弃迟到的旧视频帧，在收到新关键帧时才切换 TCP 和 UDP。桌面工具栏显示当前画面实际使用的传输方式。
 - **设置 → 关于** 可以直接打开本项目的 GitHub 仓库。
 - **进入桌面后默认全屏**，自动隐藏 Android 状态栏、导航栏和应用的上下工具栏。从屏幕边缘滑动可以临时唤出系统栏。
-- **四指轻点画面**即可显示或收起上下工具栏。沉浸版也支持用 **Android 返回键或返回手势**切换工具栏。软键盘或会话面板打开时，返回操作会优先关闭它们。
+- **四指轻点画面**即可显示或收起上下工具栏。也可以用 **Android 返回键或返回手势**切换工具栏。软键盘或会话面板打开时，返回操作会优先关闭它们。
 - **桌面始终保持原有比例**。工具栏或软键盘占用空间时，画面会等比缩小并居中，边缘可能留黑。光标、触控和拖放位置会随画面一起调整。
 
 在小米平板 6 Pro（Android 15）上连接 Mac 端 Yosei `0.9.29` 横屏实测，桌面全屏时为 **2880 × 1800**，展开上下工具栏后为 **2512 × 1570**，收起后恢复全屏。两种尺寸都保持 **16∶10**。
@@ -147,15 +147,15 @@
 
 ## 下载与安装
 
-**[下载沉浸版 APK（0.9.32 test2）](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/Yosei-Pad-Xiaomi-0.9.32-test2-Eternallwy-update.apk)** · [预发布说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2-test2) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2-test2/SHA256SUMS.txt)
+**[下载 Yosei-Mi 0.9.32 正式版 APK](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk)** · [版本说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk.sha256)
 
-**从本仓库的旧版升级时，请直接覆盖安装，保留配对和设置。** 已在小米平板 6 Pro（Android 15）验证覆盖安装。Android 13 及以上使用新签名 `CN=Eternallwy`，Android 10–12L 沿用旧签名。
+**从本仓库的旧版或测试版升级时，请先断开远程会话，再直接覆盖安装，以保留配对和设置。** Android 13 及以上使用新签名 `CN=Eternallwy`，Android 10–12L 沿用旧签名。
 
-1. 在平板上打开下载的 APK，安装「Yosei 沉浸版」。
-2. **小米平板用户需要打开「游戏空间」，将「Yosei 沉浸版」添加到应用列表。**
-3. 打开「Yosei 沉浸版」，选择你的 Mac。首次连接时，输入 Mac 上显示的配对码。
+1. 在平板上打开下载的 APK，安装「Yosei-Mi」。
+2. **小米平板用户需要打开「游戏空间」，将「Yosei-Mi」添加到应用列表。**
+3. 打开「Yosei-Mi」，选择你的 Mac。首次连接时，输入 Mac 上显示的配对码。
 
-沉浸版（`app.yosei.pad.immersive`）可以和原版同时安装，两者各自保存设置和配对信息。
+Yosei-Mi（`app.yosei.pad.immersive`）可以和原版同时安装，两者各自保存设置和配对信息。
 
 [GuangYiDing 的 Releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) 提供上游原版 APK，不包含本分支的沉浸式修改。
 

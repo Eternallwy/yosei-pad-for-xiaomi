@@ -919,7 +919,7 @@ class MainActivity : ComponentActivity() {
                 setImmersiveMode(true)
             }
         }
-        // Android 10+ restricts background clipboard reads: when returning to Yosei Pad from
+        // Android 10+ restricts background clipboard reads: when returning to the app from
         // Gallery/WeChat/Chrome/etc., automatically sync any newly copied tablet text or image to Mac.
         if (hasFocus &&
             ::session.isInitialized &&
@@ -1434,8 +1434,9 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             "(logcat unavailable)"
         }
+        val reportTitle = "${getString(R.string.app_name)} Diagnostic Report"
         val report = buildString {
-            appendLine("=== Yosei Pad Diagnostic Report ===")
+            appendLine("=== $reportTitle ===")
             appendLine("Privacy: Contains NO screen pixels, NO clipboard data, NO private keys.")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
             appendLine("Display: ${dm.widthPixels}x${dm.heightPixels} @ ${dm.density}x, preset=${preferences.scalePreset.name}, hz=${preferences.refreshHz}")
@@ -1452,7 +1453,7 @@ class MainActivity : ComponentActivity() {
         }
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Yosei Pad Diagnostic Report")
+            putExtra(Intent.EXTRA_SUBJECT, reportTitle)
             putExtra(Intent.EXTRA_TEXT, report)
         }
         startActivity(
