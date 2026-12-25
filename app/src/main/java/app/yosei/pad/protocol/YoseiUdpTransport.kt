@@ -89,6 +89,8 @@ class YoseiUdpTransport(
         reassembler.reset()
     }
 
+    fun updateRoundTripTime(rttMs: Int) = reassembler.updateRoundTripTime(rttMs)
+
     fun start(
         host: String,
         udpPort: Int,
@@ -110,7 +112,7 @@ class YoseiUdpTransport(
                 sock.sendBufferSize = 512 * 1024
                 // Short poll timeout so VideoFrameReassembler can NACK stalled tail-chunk losses
                 // and trigger fast keyframe recovery even when incoming motion stops.
-                sock.soTimeout = 25
+                sock.soTimeout = IDLE_POLL_MS
 
                 val tokenSalt = ByteArray(4)
                 YoseiWire.putBigEndianInt(tokenSalt, 0, sessionToken)
@@ -383,7 +385,7 @@ class YoseiUdpTransport(
 
     private fun sendNack(frameId: Int, missing: List<Int>) {
         if (missing.isEmpty()) return
-        val count = missing.size.coerceAtMost(64)
+        val count = missing.size.coerceAtMost(MAX_NACK_CHUNKS)
         val out = ByteArray(8 + count * 2)
         out[0] = MAGIC_V
         out[1] = SUB_NACK
@@ -421,8 +423,21 @@ class YoseiUdpTransport(
         val pkt = DatagramPacket(wireBuf, wireBuf.size)
         var recvCount = _datagramsReceived.value
         var lastTickMicros = System.nanoTime() / 1000L
+        var lastReportMicros = lastTickMicros
+        var pollMs = IDLE_POLL_MS
         while (isActive && !sock.isClosed && transportGen.get() == gen) {
             try {
+                // Only shorten the normal idle poll while an early tail has left a hole.
+                // In-order frames never wait for a timer or change the socket timeout.
+                val deadline = reassembler.nextReorderCheckMicros
+                val waitMs = if (deadline == Long.MAX_VALUE) IDLE_POLL_MS else {
+                    ((deadline - System.nanoTime() / 1000L + 999L) / 1000L)
+                        .coerceIn(1L, IDLE_POLL_MS.toLong()).toInt()
+                }
+                if (waitMs != pollMs) {
+                    sock.soTimeout = waitMs
+                    pollMs = waitMs
+                }
                 // CRITICAL: Reset pkt.length before every receive() so a small packet never truncates larger video chunks!
                 pkt.length = wireBuf.size
                 sock.receive(pkt)
@@ -440,9 +455,15 @@ class YoseiUdpTransport(
                 }
                 handleDatagram(plainBuf, plainLen, nowMicros)
                 // Audio datagrams arrive every ~10ms, preventing SocketTimeoutException; run periodic tick here too.
-                if (nowMicros - lastTickMicros >= TICK_INTERVAL_MICROS) {
+                if (nowMicros - lastTickMicros >= TICK_INTERVAL_MICROS ||
+                    nowMicros >= reassembler.nextReorderCheckMicros
+                ) {
                     lastTickMicros = nowMicros
                     handleReassemblerTick(nowMicros)
+                }
+                if (nowMicros - lastReportMicros >= 10_000_000L) {
+                    lastReportMicros = nowMicros
+                    Log.i(TAG, reassembler.takeRepairReport())
                 }
             } catch (_: java.net.SocketTimeoutException) {
                 if (!isActive || sock.isClosed || transportGen.get() != gen) break
@@ -513,9 +534,6 @@ class YoseiUdpTransport(
                 // Do NOT apply inlineParamSets before the keyframe finishes assembling:
                 // applying new-resolution SPS/PPS while an older-resolution frame is still in flight
                 // causes MediaCodec resolution mismatches and visual corruption.
-                if (result.nackMissing.isNotEmpty()) {
-                    sendNack(result.frameId, result.nackMissing)
-                }
                 for (req in result.extraNacks) {
                     sendNack(req.frameId, req.missing)
                 }
@@ -579,6 +597,8 @@ class YoseiUdpTransport(
         private const val OUTBOUND_QUEUE_CAPACITY = 256
         private const val MAX_INPUT_DATAGRAM_BYTES = 4095
         private const val TICK_INTERVAL_MICROS = 15_000L
+        private const val IDLE_POLL_MS = 25
+        internal const val MAX_NACK_CHUNKS = 64
         private val POISON_PILL = ByteArray(0)
         const val DEFAULT_UDP_PORT = 7703
         const val MAGIC_V: Byte = 0x56 // 'V'
@@ -634,7 +654,7 @@ class YoseiUdpTransport(
  * - Strict HEVC reference-frame continuity: NEVER delivers a P-frame across a missing predecessor
  *   (holds ahead-of-order completed frames while waiting briefly for NACK repair, and triggers
  *   fast keyframe recovery instead of feeding broken inter-frames into MediaCodec!)
- * - Proactive NACK on tail chunk, on newer-frame arrival (catches lost last chunks!), and on stall ticks
+ * - Allow brief reordering before requesting missing chunks, even when the last chunk arrived first.
  * - Automatic recovery if host resets frameId sequence on a new keyframe (e.g. resolution/canvas change)
  * - Bounded in-flight assembly slot table (zero boxing / zero ConcurrentHashMap churn)
  * - Single-copy contiguous fast path for in-order chunk arrival
@@ -664,7 +684,6 @@ internal class VideoFrameReassembler(
         data class Incomplete(
             val frameId: Int,
             val inlineParamSets: List<ByteArray>,
-            val nackMissing: List<Int>,
             val extraNacks: List<NackRequest> = emptyList(),
             val needKeyframe: Boolean = false
         ) : Result()
@@ -697,6 +716,8 @@ internal class VideoFrameReassembler(
 
         val isKeyframe: Boolean get() = (flags and 0x01) != 0
         val isCompleted: Boolean get() = completedFrame != null
+        val isCalmLane: Boolean get() = frameId < 0
+        val maxNacks: Int get() = if (isKeyframe) MAX_NACKS_PER_KEYFRAME else MAX_NACKS_PER_FRAME
 
         // In-order contiguous fast path (zero per-chunk array allocations & zero assembly copy!)
         var outOfOrderMode = false
@@ -819,15 +840,19 @@ internal class VideoFrameReassembler(
             }
             if (!outOfOrderMode) {
                 if (inOrderExpected >= tailEnd) return emptyList()
-                val missing = ArrayList<Int>(tailEnd - inOrderExpected)
-                for (i in inOrderExpected until tailEnd) missing.add(i)
+                val end = minOf(tailEnd, inOrderExpected + YoseiUdpTransport.MAX_NACK_CHUNKS)
+                val missing = ArrayList<Int>(end - inOrderExpected)
+                for (i in inOrderExpected until end) missing.add(i)
                 return missing
             }
             if (inOrderPrefixCount >= tailEnd) return emptyList()
-            val missing = ArrayList<Int>((tailEnd - receivedCount).coerceAtLeast(1))
+            val missing = ArrayList<Int>((tailEnd - receivedCount).coerceIn(1, YoseiUdpTransport.MAX_NACK_CHUNKS))
             val chunks = oooChunks!!
             for (i in inOrderPrefixCount until tailEnd) {
-                if (chunks[i] == null) missing.add(i)
+                if (chunks[i] == null) {
+                    missing.add(i)
+                    if (missing.size == YoseiUdpTransport.MAX_NACK_CHUNKS) break
+                }
             }
             return missing
         }
@@ -845,10 +870,41 @@ internal class VideoFrameReassembler(
     private var awaitingKeyframe = false
     private var gapStartMicros = 0L
     private var lastKeyframeSignalMicros = 0L
+    @Volatile var nextReorderCheckMicros = Long.MAX_VALUE
+        private set
+    private var retryMicros = MIN_NACK_RETRY_MICROS
+    private var reorderedFrames = 0
+    private var repairRequests = 0
+    private var requestedChunks = 0
+    private var retries = 0
+
+    // Control RTT is a hint for retries only. Never delay the first request on a slow link.
+    @Synchronized
+    fun updateRoundTripTime(rttMs: Int) {
+        retryMicros = ((rttMs.toLong() + 10L) * 1000L)
+            .coerceIn(MIN_NACK_RETRY_MICROS, MAX_NACK_RETRY_MICROS)
+    }
+
+    @Synchronized
+    fun takeRepairReport(): String {
+        val report = "UDP repair: reorderedWithoutNack=$reorderedFrames requests=$repairRequests " +
+            "chunks=$requestedChunks retries=$retries retryMs=${retryMicros / 1000L}"
+        clearCounters()
+        return report
+    }
+
+    private fun clearCounters() {
+        reorderedFrames = 0
+        repairRequests = 0
+        requestedChunks = 0
+        retries = 0
+    }
 
     @Synchronized
     fun reset() {
         clearSlots()
+        retryMicros = MIN_NACK_RETRY_MICROS
+        clearCounters()
         hasDeliveredFrame = false
         highestDeliveredFrameId = 0
         newestSendMicros = 0L
@@ -952,14 +1008,17 @@ internal class VideoFrameReassembler(
                 return Result.Incomplete(
                     frameId = frameId,
                     inlineParamSets = extractedParamSets,
-                    nackMissing = emptyList(),
                     needKeyframe = reAsk
                 )
             }
         }
 
         // Fast path: single-chunk frame that can be delivered immediately (no gap blocking it)
-        val canDeliverNow = isCalmLane || isKey || (!awaitingKeyframe && (!hasDeliveredFrame || frameId == highestDeliveredFrameId + 1))
+        // Preserve the initial reference if its successor arrives before the last repair.
+        val canDeliverNow = isCalmLane || isKey || (!awaitingKeyframe && when {
+            hasDeliveredFrame -> frameId == highestDeliveredFrameId + 1
+            else -> activeCount == 0 || findNewestInFlightKeyframeId() == null
+        })
         if (chunkCount == 1 && canDeliverNow) {
             val hvcc = ByteArray(payloadLen)
             System.arraycopy(plain, payloadStart, hvcc, 0, payloadLen)
@@ -1003,18 +1062,18 @@ internal class VideoFrameReassembler(
         // Lookup or allocate slot in bounded primitive table
         val slotIdx = findOrAllocateSlot(frameId, chunkCount, flags, ptsMicros, sendMicros, nowMicros)
         val assembly = slotAssemblies[slotIdx]!!
+        if (!assembly.addChunk(chunkIdx, plain, payloadStart, payloadLen, nowMicros)) {
+            return Result.Ignored
+        }
         if (extractedParamSets.isNotEmpty()) {
             assembly.inlineParamSets = extractedParamSets
         }
 
-        if (chunkIdx < assembly.chunkCount) {
-            assembly.addChunk(chunkIdx, plain, payloadStart, payloadLen, nowMicros)
-        }
-
-        // Proactively NACK older incomplete frames when a newer frame starts arriving (catches lost last chunks!)
-        val extraNacks = if (!isCalmLane) collectProactiveNacks(frameId, nowMicros) else emptyList()
+        // A new independent picture supersedes earlier missing references on completion.
+        val extraNacks = if (isCalmLane || isKey) emptyList() else collectProactiveNacks(frameId, nowMicros)
 
         if (assembly.receivedCount == assembly.chunkCount) {
+            if (assembly.outOfOrderMode && assembly.nackCount == 0) reorderedFrames++
             val frameParamSets = assembly.inlineParamSets
             if (isCalmLane) {
                 val frame = assembly.finalizeFrame()
@@ -1055,7 +1114,7 @@ internal class VideoFrameReassembler(
             // Ahead-of-order P-frame completed while predecessor (highestDeliveredFrameId + 1) is still missing:
             // Buffer it so NACK repair can complete the predecessor cleanly, or escalate to keyframe recovery on timeout.
             assembly.finalizeFrame()
-            if (!awaitingKeyframe) {
+            if (!awaitingKeyframe && hasDeliveredFrame) {
                 if (gapStartMicros == 0L) gapStartMicros = nowMicros
                 if (shouldEscalateToKeyframe(frameId, nowMicros)) {
                     return enterKeyframeRecovery(frameId, extractedParamSets, nowMicros)
@@ -1064,22 +1123,11 @@ internal class VideoFrameReassembler(
             return Result.Incomplete(
                 frameId = frameId,
                 inlineParamSets = extractedParamSets,
-                nackMissing = emptyList(),
                 extraNacks = extraNacks
             )
         }
 
-        // Frame is still incomplete
-        var missing: List<Int> = emptyList()
-        val maxNacks = if (assembly.isKeyframe) MAX_NACKS_PER_KEYFRAME else MAX_NACKS_PER_FRAME
-        if (chunkIdx == chunkCount - 1 &&
-            assembly.nackCount < maxNacks &&
-            (assembly.nackCount == 0 || nowMicros - assembly.lastNackMicros >= NACK_RETRY_MICROS)
-        ) {
-            assembly.nackCount++
-            assembly.lastNackMicros = nowMicros
-            missing = assembly.collectMissingIndices(includeTail = false)
-        }
+        scheduleReorderCheck(assembly)
 
         if (!isCalmLane && !awaitingKeyframe && hasDeliveredFrame && frameId > highestDeliveredFrameId + 1) {
             if (gapStartMicros == 0L) gapStartMicros = nowMicros
@@ -1091,108 +1139,83 @@ internal class VideoFrameReassembler(
         return Result.Incomplete(
             frameId = frameId,
             inlineParamSets = extractedParamSets,
-            nackMissing = missing,
             extraNacks = extraNacks
         )
     }
 
-    /**
-     * Periodic tick (every ~15-25ms) to NACK stalled incomplete frames (including in-flight
-     * recovery keyframes!) whose tail or interior chunk was lost, and to escalate persistent
-     * frame gaps to keyframe recovery.
-     */
+    private fun scheduleReorderCheck(asm: FrameAssembly) {
+        if (asm.nackCount == 0 && asm.remainingTailChunks() == 0) {
+            nextReorderCheckMicros = minOf(nextReorderCheckMicros, asm.lastArrivalMicros + REORDER_GRACE_MICROS)
+        }
+    }
+
+    // Both the periodic timer and subsequent frames must honor the same reorder and retry windows.
+    private fun requestRepair(asm: FrameAssembly, nowMicros: Long, newerFrame: Boolean): NackRequest? {
+        if (asm.nackCount >= asm.maxNacks) return null
+        if (asm.nackCount > 0 && nowMicros - asm.lastNackMicros < retryMicros) return null
+        val stall = nowMicros - asm.lastArrivalMicros
+        val tail = asm.remainingTailChunks()
+        val grace = when {
+            tail == 0 -> REORDER_GRACE_MICROS
+            newerFrame -> PROACTIVE_NACK_GRACE_MICROS
+            else -> NACK_STALL_MICROS
+        }
+        if (stall < grace) {
+            scheduleReorderCheck(asm)
+            return null
+        }
+        val missing = asm.collectMissingIndices(
+            includeTail = tail <= LARGE_TAIL_THRESHOLD || stall >= LARGE_TAIL_NACK_STALL_MICROS,
+            maxTailCount = MAX_TAIL_NACK_WINDOW
+        )
+        if (missing.isEmpty()) return null
+        if (asm.nackCount > 0) retries++
+        asm.nackCount++
+        asm.lastNackMicros = nowMicros
+        repairRequests++
+        requestedChunks += missing.size
+        return NackRequest(asm.frameId, missing)
+    }
+
+    /** Recover missing pieces even if there is no subsequent motion or audio. */
     @Synchronized
     fun onTick(nowMicros: Long): TickResult {
-        if (awaitingKeyframe) {
-            val keyNacks = ArrayList<NackRequest>(2)
-            var activeInFlightKey = false
-            for (i in 0 until maxInFlightAssemblies) {
-                if (!slotUsed[i]) continue
-                val asm = slotAssemblies[i] ?: continue
-                if (!asm.isKeyframe || asm.isCompleted) continue
-                val stallUs = nowMicros - asm.lastArrivalMicros
-                val lifetimeUs = nowMicros - asm.firstArrivalMicros
-                if (stallUs < MAX_KEYFRAME_STALL_MICROS && lifetimeUs < MAX_KEYFRAME_LIFETIME_MICROS) {
-                    activeInFlightKey = true
-                }
-                val tailGraceUs = if (asm.remainingTailChunks() > LARGE_TAIL_THRESHOLD) {
-                    LARGE_TAIL_NACK_STALL_MICROS
-                } else {
-                    NACK_STALL_MICROS
-                }
-                if (stallUs >= NACK_STALL_MICROS &&
-                    asm.nackCount < MAX_NACKS_PER_KEYFRAME &&
-                    (asm.nackCount == 0 || nowMicros - asm.lastNackMicros >= NACK_RETRY_MICROS)
-                ) {
-                    val includeTail = stallUs >= tailGraceUs
-                    val miss = asm.collectMissingIndices(
-                        includeTail = includeTail,
-                        maxTailCount = MAX_TAIL_NACK_WINDOW
-                    )
-                    if (miss.isNotEmpty()) {
-                        asm.nackCount++
-                        asm.lastNackMicros = nowMicros
-                        keyNacks.add(NackRequest(asm.frameId, miss))
-                    }
-                }
-            }
-            val reAsk = !activeInFlightKey && (nowMicros - lastKeyframeSignalMicros >= KEYFRAME_RETRY_MICROS)
-            if (reAsk) lastKeyframeSignalMicros = nowMicros
-            return TickResult(keyNacks, reAsk)
+        nextReorderCheckMicros = Long.MAX_VALUE
+        if (activeCount == 0 && !awaitingKeyframe && gapStartMicros == 0L) {
+            return TickResult(emptyList(), false)
         }
-        if (activeCount == 0) return TickResult(emptyList(), false)
 
-        val nacks = ArrayList<NackRequest>(2)
-        var escalate = false
-        for (i in 0 until maxInFlightAssemblies) {
-            if (!slotUsed[i]) continue
+        for (i in slotAssemblies.indices) {
             val asm = slotAssemblies[i] ?: continue
-            if (asm.isCompleted) continue
-            val stallUs = nowMicros - asm.lastArrivalMicros
-            val maxNacks = if (asm.isKeyframe) MAX_NACKS_PER_KEYFRAME else MAX_NACKS_PER_FRAME
-            val tailGraceUs = if (asm.remainingTailChunks() > LARGE_TAIL_THRESHOLD) {
-                LARGE_TAIL_NACK_STALL_MICROS
-            } else {
-                NACK_STALL_MICROS
-            }
-            if (stallUs >= NACK_STALL_MICROS &&
-                asm.nackCount < maxNacks &&
-                (asm.nackCount == 0 || nowMicros - asm.lastNackMicros >= NACK_RETRY_MICROS)
-            ) {
-                val includeTail = stallUs >= tailGraceUs
-                val miss = asm.collectMissingIndices(
-                    includeTail = includeTail,
-                    maxTailCount = MAX_TAIL_NACK_WINDOW
-                )
-                if (miss.isNotEmpty()) {
-                    asm.nackCount++
-                    asm.lastNackMicros = nowMicros
-                    nacks.add(NackRequest(asm.frameId, miss))
-                }
-            } else if (hasDeliveredFrame &&
-                asm.frameId == highestDeliveredFrameId + 1 &&
-                asm.nackCount >= maxNacks &&
-                (nowMicros - asm.firstArrivalMicros) >= effectiveGapWaitMicros(asm, nowMicros)
-            ) {
-                escalate = true
+            // Never request a packet which onChunk would discard as obsolete.
+            if (!asm.isCompleted && isStale(asm.sendMicros)) removeSlot(i)
+        }
+        if (!awaitingKeyframe) {
+            val pred = if (hasDeliveredFrame) findSlotAssembly(highestDeliveredFrameId + 1)
+                else findNewestInFlightKeyframeId()?.let { findSlotAssembly(it) }
+            val wait = effectiveGapWaitMicros(pred, nowMicros)
+            val gapExpired = hasDeliveredFrame && gapStartMicros != 0L && nowMicros - gapStartMicros >= wait
+            // On an idle screen let the final repair come back before requesting another IDR.
+            val repairsExhausted = pred != null && !pred.isCompleted && pred.nackCount >= pred.maxNacks &&
+                nowMicros - pred.firstArrivalMicros >= wait && nowMicros - pred.lastNackMicros >= retryMicros
+            if (gapExpired || repairsExhausted) {
+                clearNonKeyframeSlots()
+                awaitingKeyframe = true
+                gapStartMicros = 0L
+                lastKeyframeSignalMicros = nowMicros
+                return TickResult(emptyList(), true)
             }
         }
-
-        if (!escalate && hasDeliveredFrame && gapStartMicros != 0L) {
-            val pred = findSlotAssembly(highestDeliveredFrameId + 1)
-            if ((nowMicros - gapStartMicros) >= effectiveGapWaitMicros(pred, nowMicros)) {
-                escalate = true
-            }
+        val nacks = ArrayList<NackRequest>(2)
+        for (asm in slotAssemblies) {
+            if (asm == null || asm.isCompleted) continue
+            if (awaitingKeyframe && (!asm.isKeyframe || asm.isCalmLane)) continue
+            requestRepair(asm, nowMicros, newerFrame = false)?.let { nacks.add(it) }
         }
-
-        if (escalate) {
-            clearNonKeyframeSlots()
-            awaitingKeyframe = true
-            gapStartMicros = 0L
-            lastKeyframeSignalMicros = nowMicros
-            return TickResult(emptyList(), true)
-        }
-        return TickResult(nacks, false)
+        val reAsk = awaitingKeyframe && !hasActiveInFlightKeyframe(nowMicros) &&
+            nowMicros - lastKeyframeSignalMicros >= KEYFRAME_RETRY_MICROS
+        if (reAsk) lastKeyframeSignalMicros = nowMicros
+        return TickResult(nacks, reAsk)
     }
 
     private fun findOrAllocateSlot(
@@ -1251,38 +1274,12 @@ internal class VideoFrameReassembler(
     private fun collectProactiveNacks(newerFrameId: Int, nowMicros: Long): List<NackRequest> {
         if (activeCount <= 1) return emptyList()
         var nacks: ArrayList<NackRequest>? = null
-        for (i in 0 until maxInFlightAssemblies) {
-            if (!slotUsed[i]) continue
-            val asm = slotAssemblies[i] ?: continue
-            if (asm.isCompleted) continue
-            val frameLead = newerFrameId - asm.frameId
-            if (frameLead <= 0) continue
-            val stallUs = nowMicros - asm.lastArrivalMicros
-            val tailGraceUs = if (asm.remainingTailChunks() > LARGE_TAIL_THRESHOLD) {
-                LARGE_TAIL_NACK_STALL_MICROS
-            } else {
-                PROACTIVE_NACK_GRACE_MICROS
-            }
-            val tailStalled = stallUs >= tailGraceUs
-            val maxNacks = if (asm.isKeyframe) MAX_NACKS_PER_KEYFRAME else MAX_NACKS_PER_FRAME
-            // Only NACK unsent tail chunks once chunks stop arriving for tailGraceUs;
-            // while chunks are actively pacing in, only NACK interior holes (frameLead >= 2) so
-            // Mac's pacer isn't flooded with premature repairs that collapse bitrate.
-            if (!tailStalled && frameLead < 2) continue
-            if (asm.nackCount < maxNacks &&
-                (asm.nackCount == 0 || nowMicros - asm.lastNackMicros >= NACK_RETRY_MICROS)
-            ) {
-                val miss = asm.collectMissingIndices(
-                    includeTail = tailStalled,
-                    maxTailCount = MAX_TAIL_NACK_WINDOW
-                )
-                if (miss.isNotEmpty()) {
-                    asm.nackCount++
-                    asm.lastNackMicros = nowMicros
-                    if (nacks == null) nacks = ArrayList(2)
-                    nacks.add(NackRequest(asm.frameId, miss))
-                }
-            }
+        for (asm in slotAssemblies) {
+            if (asm == null || asm.isCompleted || asm.isCalmLane || asm.frameId >= newerFrameId) continue
+            if (isStale(asm.sendMicros) || (awaitingKeyframe && !asm.isKeyframe)) continue
+            val repair = requestRepair(asm, nowMicros, newerFrame = true) ?: continue
+            if (nacks == null) nacks = ArrayList(2)
+            nacks.add(repair)
         }
         return nacks ?: emptyList()
     }
@@ -1320,7 +1317,7 @@ internal class VideoFrameReassembler(
         }
         var hasAheadFrame = false
         for (i in 0 until maxInFlightAssemblies) {
-            if (slotUsed[i] && (slotIds[i] - highestDeliveredFrameId) > 1) {
+            if (slotUsed[i] && slotIds[i] >= 0 && slotIds[i] - highestDeliveredFrameId > 1) {
                 hasAheadFrame = true
                 break
             }
@@ -1333,7 +1330,7 @@ internal class VideoFrameReassembler(
         for (i in 0 until maxInFlightAssemblies) {
             if (!slotUsed[i]) continue
             val asm = slotAssemblies[i] ?: continue
-            if (asm.isKeyframe) {
+            if (asm.isKeyframe && !asm.isCalmLane && !isStale(asm.sendMicros)) {
                 if (newest == null || (asm.frameId - newest) > 0) {
                     newest = asm.frameId
                 }
@@ -1346,7 +1343,7 @@ internal class VideoFrameReassembler(
         for (i in 0 until maxInFlightAssemblies) {
             if (!slotUsed[i]) continue
             val asm = slotAssemblies[i] ?: continue
-            if (!asm.isKeyframe || asm.isCompleted) continue
+            if (!asm.isKeyframe || asm.isCompleted || asm.isCalmLane || isStale(asm.sendMicros)) continue
             if ((nowMicros - asm.lastArrivalMicros) < MAX_KEYFRAME_STALL_MICROS &&
                 (nowMicros - asm.firstArrivalMicros) < MAX_KEYFRAME_LIFETIME_MICROS
             ) {
@@ -1404,14 +1401,13 @@ internal class VideoFrameReassembler(
         return Result.Incomplete(
             frameId = frameId,
             inlineParamSets = extractedParamSets,
-            nackMissing = emptyList(),
             needKeyframe = true
         )
     }
 
     private fun pruneStrictlyOlderThan(completedFrameId: Int) {
         for (i in 0 until maxInFlightAssemblies) {
-            if (slotUsed[i] && (completedFrameId - slotIds[i]) > 0) {
+            if (slotUsed[i] && slotIds[i] in 0 until completedFrameId) {
                 removeSlot(i)
             }
         }
@@ -1426,6 +1422,7 @@ internal class VideoFrameReassembler(
     }
 
     private fun clearSlots() {
+        nextReorderCheckMicros = Long.MAX_VALUE
         for (i in 0 until maxInFlightAssemblies) {
             slotUsed[i] = false
             slotAssemblies[i] = null
@@ -1440,7 +1437,9 @@ internal class VideoFrameReassembler(
         private const val LARGE_FRAME_CHUNK_THRESHOLD = 32
         private const val MAX_TAIL_NACK_WINDOW = 24
         private const val PROACTIVE_NACK_GRACE_MICROS = 12_000L // 12ms reorder grace before first NACK
-        private const val NACK_RETRY_MICROS = 30_000L           // 30ms between NACK retries
+        private const val REORDER_GRACE_MICROS = 8_000L
+        private const val MIN_NACK_RETRY_MICROS = 30_000L
+        private const val MAX_NACK_RETRY_MICROS = 90_000L
         private const val NACK_STALL_MICROS = 20_000L           // 20ms idle stall triggers interior / small-tail NACK
         private const val LARGE_TAIL_NACK_STALL_MICROS = 60_000L // 60ms idle stall before NACKing large paced tail
         private const val ACTIVE_PACING_WINDOW_MICROS = 45_000L // Large frame receiving chunks within 45ms is actively pacing

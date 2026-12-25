@@ -212,7 +212,7 @@ class PerformanceOptimizationCorrectnessTest {
         assertTrue(reassembler.onChunk(makeChunk(1, 0, 4, 0x01, p0), 10L) is VideoFrameReassembler.Result.Incomplete)
         assertTrue(reassembler.onChunk(makeChunk(1, 1, 4, 0x01, p1), 11L) is VideoFrameReassembler.Result.Incomplete)
         // Duplicate chunk 1 must be ignored
-        assertTrue(reassembler.onChunk(makeChunk(1, 1, 4, 0x01, p1), 12L) is VideoFrameReassembler.Result.Incomplete)
+        assertTrue(reassembler.onChunk(makeChunk(1, 1, 4, 0x01, p1), 12L) is VideoFrameReassembler.Result.Ignored)
         assertTrue(reassembler.onChunk(makeChunk(1, 2, 4, 0x01, p2), 13L) is VideoFrameReassembler.Result.Incomplete)
         val r1 = reassembler.onChunk(makeChunk(1, 3, 4, 0x01, p3), 14L) as VideoFrameReassembler.Result.Complete
         assertArrayEquals(p0 + p1 + p2 + p3, r1.frame.hvccData)
@@ -221,9 +221,10 @@ class PerformanceOptimizationCorrectnessTest {
         assertTrue(reassembler.onChunk(makeChunk(2, 0, 4, 0x00, p0), 20L) is VideoFrameReassembler.Result.Incomplete)
         assertTrue(reassembler.onChunk(makeChunk(2, 1, 4, 0x00, p1), 21L) is VideoFrameReassembler.Result.Incomplete)
         val inc3 = reassembler.onChunk(makeChunk(2, 3, 4, 0x00, p3), 22L) as VideoFrameReassembler.Result.Incomplete
-        assertEquals(listOf(2), inc3.nackMissing)
+        assertTrue(inc3.extraNacks.isEmpty())
         val r2 = reassembler.onChunk(makeChunk(2, 2, 4, 0x00, p2), 23L) as VideoFrameReassembler.Result.Complete
         assertArrayEquals(p0 + p1 + p2 + p3, r2.frame.hvccData)
+        assertTrue(reassembler.onTick(8_100L).nacks.isEmpty())
 
         // 3. Inline param sets on chunk 0 (flags & 0x02 != 0)
         val vps = byteArrayOf(0x40, 0x01, 0x0c)

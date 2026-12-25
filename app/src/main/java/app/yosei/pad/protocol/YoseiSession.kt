@@ -1242,6 +1242,7 @@ class YoseiSession(
                     val rttMs = ((nowMicros - t0).coerceAtLeast(0L) / 1000L).toInt()
                     val cur = _state.value
                     if (cur is SessionState.Connected) {
+                        udpTransport.updateRoundTripTime(rttMs)
                         _state.value = cur.copy(rttMs = rttMs)
                     }
                 }

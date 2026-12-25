@@ -83,16 +83,16 @@ class UdpTransportAndCipherTest {
     }
 
     @Test
-    fun reassembler_bounds_incomplete_assemblies_and_emits_nack() {
+    fun reassembler_bounds_incomplete_assemblies_and_tolerates_brief_reordering() {
         val reassembler = VideoFrameReassembler(maxInFlightAssemblies = 8)
 
-        // Out-of-order: chunk 1 (last) arrives before chunk 0 -> should request NACK for [0]
+        // Out-of-order: chunk 1 arrives before chunk 0. Allow a short reorder window.
         val inc = reassembler.onChunk(
             buildVideoChunk(frameId = 10, chunkIdx = 1, chunkCount = 2, flags = 0x00, body = byteArrayOf(22, 23)),
             nowMicros = 100L
         )
         assertTrue(inc is VideoFrameReassembler.Result.Incomplete)
-        assertEquals(listOf(0), (inc as VideoFrameReassembler.Result.Incomplete).nackMissing)
+        assertTrue((inc as VideoFrameReassembler.Result.Incomplete).extraNacks.isEmpty())
 
         // Complete frame 10 with chunk 0
         val comp = reassembler.onChunk(
@@ -101,6 +101,7 @@ class UdpTransportAndCipherTest {
         )
         assertTrue(comp is VideoFrameReassembler.Result.Complete)
         assertArrayEquals(byteArrayOf(11, 12, 22, 23), (comp as VideoFrameReassembler.Result.Complete).frame.hvccData)
+        assertTrue(reassembler.onTick(nowMicros = 8_100L).nacks.isEmpty())
 
         // Feed 50 incomplete frames under continuous packet loss -> map must stay bounded
         for (fid in 20 until 70) {
@@ -173,7 +174,7 @@ class UdpTransportAndCipherTest {
             nowMicros = 10_000L
         )
         assertTrue(f101c0 is VideoFrameReassembler.Result.Incomplete)
-        assertTrue((f101c0 as VideoFrameReassembler.Result.Incomplete).nackMissing.isEmpty())
+        assertTrue((f101c0 as VideoFrameReassembler.Result.Incomplete).extraNacks.isEmpty())
 
         // Frame 102 (1-chunk P-frame) arrives while frame 101 is still missing chunk 1:
         // MUST NOT deliver frame 102 across the gap! MUST proactively NACK frame 101 chunk [1]!
@@ -468,6 +469,50 @@ class UdpTransportAndCipherTest {
         val pPrev = sealWithExplicitCounter(bigCounter - 1L, "prev".toByteArray())
         assertArrayEquals("prev".toByteArray(), receiver.open(pPrev))
         assertNull(receiver.open(pPrev))
+    }
+
+    @Test
+    fun udpTransport_repairsOnlyTheMissingInteriorChunkWhenTheSenderGoesIdle() {
+        val secret = ByteArray(32) { it.toByte() }
+        val token = 0x12345678
+        val salt = ByteBuffer.allocate(4).putInt(token).array()
+        val host = DatagramCipher(secret, salt, isInitiator = false)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val frames = java.util.concurrent.LinkedBlockingQueue<ByteArray>()
+        val transport = YoseiUdpTransport(scope, { frames.offer(it.hvccData) }, {})
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        DatagramSocket(0, loopback).use { socket ->
+            try {
+                socket.soTimeout = 2_000
+                transport.start(loopback.hostAddress!!, socket.localPort, secret, token)
+                val packet = DatagramPacket(ByteArray(4096), 4096)
+                socket.receive(packet)
+                val peer = packet.socketAddress
+                assertEquals(YoseiUdpTransport.SUB_HELLO, host.open(packet.data, packet.length)!![1])
+                fun send(part: Int) {
+                    val chunk = buildVideoChunk(10, part, 3, 1, body = byteArrayOf(part.toByte()))
+                    val bytes = host.seal(chunk)
+                    socket.send(DatagramPacket(bytes, bytes.size, peer))
+                }
+                send(0)
+                send(2)
+                // No further video or audio traffic. The receive timeout must drive the repair.
+                val deadline = System.nanoTime() + 2_000_000_000L
+                var nack: ByteArray? = null
+                while (nack == null && System.nanoTime() < deadline) {
+                    packet.length = packet.data.size
+                    socket.receive(packet)
+                    val data = host.open(packet.data, packet.length)!!
+                    if (data[1] == YoseiUdpTransport.SUB_NACK) nack = data
+                }
+                assertArrayEquals(byteArrayOf(0x56, 2, 0, 0, 0, 10, 0, 1, 0, 1), nack)
+                send(1)
+                assertArrayEquals(byteArrayOf(0, 1, 2), frames.poll(2, TimeUnit.SECONDS))
+            } finally {
+                transport.stop()
+                scope.cancel()
+            }
+        }
     }
 
     @Test

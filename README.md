@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk"><b>下载 Yosei-Mi 0.9.32 正式版 APK</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk"><b>下载 Yosei-Mi 0.9.32 正式版 APK（UDP 优化）</b></a> ·
   <a href="#下载与安装">安装说明</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
@@ -30,6 +30,7 @@
 
 本分支基于 Yosei Pad `v0.9.29-pad.2`，针对小米平板优化了全屏显示和触控操作。
 
+- **减少 UDP 视频的重复补包**。如果最后一个分片提前到达，客户端会给乱序分片留出 8 毫秒，再请求缺失的部分。后续重试间隔随网络延迟调整，过期的画面不再请求重传。按顺序到达的完整画面无需等待。
 - **适配 Mac 端 Yosei 0.9.32，保留 0.9.29 兼容性**。开启 UDP 后，客户端会丢弃迟到的旧视频帧，在收到新关键帧时才切换 TCP 和 UDP。桌面工具栏显示当前画面实际使用的传输方式。
 - **设置 → 关于** 可以直接打开本项目的 GitHub 仓库。
 - **进入桌面后默认全屏**，自动隐藏 Android 状态栏、导航栏和应用的上下工具栏。从屏幕边缘滑动可以临时唤出系统栏。
@@ -147,7 +148,7 @@
 
 ## 下载与安装
 
-**[下载 Yosei-Mi 0.9.32 正式版 APK](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk)** · [版本说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk.sha256)
+**[下载 Yosei-Mi 0.9.32 正式版 APK（UDP 优化）](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk)** · [版本说明](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.3) · [SHA-256 校验文件](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk.sha256)
 
 **从本仓库的旧版或测试版升级时，请先断开远程会话，再直接覆盖安装，以保留配对和设置。** Android 13 及以上使用新签名 `CN=Eternallwy`，Android 10–12L 沿用旧签名。
 

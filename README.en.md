@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk"><b>Download Yosei-Mi 0.9.32 APK</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk"><b>Download Yosei-Mi 0.9.32 APK (UDP improvements)</b></a> ·
   <a href="#installation">Installation</a> ·
   <span>Android 10+ (API 29+)</span> ·
   <span>16 KB Page Size Ready</span> ·
@@ -30,6 +30,7 @@
 
 This fork builds on Yosei Pad `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
 
+- **Fewer redundant UDP video retransmissions.** When the last packet of a frame arrives early, the client allows 8 ms for reordered packets to arrive before requesting missing ones. Retry intervals adapt to network latency. The client skips obsolete frames and delivers complete frames immediately.
 - **Support for Yosei 0.9.32 and 0.9.29 on Mac.** With UDP enabled, the client drops stale video frames and waits for a fresh keyframe before switching between TCP and UDP. The desktop toolbar shows which transport is carrying the video.
 - **Settings → About** now opens this fork on GitHub.
 - **Full screen by default.** Once the desktop appears, the Android status and navigation bars and both app toolbars hide automatically. Swipe from the edge to reveal the system bars temporarily.
@@ -147,7 +148,7 @@ On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, th
 
 ## Installation
 
-**[Download Yosei-Mi 0.9.32 APK](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.2) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.2/Yosei-Mi-0.9.32.apk.sha256)
+**[Download Yosei-Mi 0.9.32 APK (UDP improvements)](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.3) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk.sha256)
 
 **Disconnect any active session, then install over the previous release or test build from this repository to keep your pairings and settings.** Android 13 and later use the new `CN=Eternallwy` certificate. Android 10–12L continue to use the previous certificate.
 
