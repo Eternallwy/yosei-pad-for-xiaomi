@@ -8,208 +8,164 @@
   <a href="README.md">简体中文</a> · <b>English</b>
 </p>
 
-<p align="center">
-  Use your Mac full screen on a Xiaomi tablet. The desktop keeps its proportions when the toolbars or on-screen keyboard appear.
-</p>
+<p align="center">Use your Mac full screen on a Xiaomi tablet. Tap with four fingers to show the controls. The desktop keeps its aspect ratio when the keyboard opens.</p>
 
 <p align="center">
-  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk"><b>Download Yosei-Mi 0.9.32 APK (UDP improvements)</b></a> ·
-  <a href="#installation">Installation</a> ·
-  <span>Android 10+ (API 29+)</span> ·
-  <span>16 KB Page Size Ready</span> ·
-  <span>arm64-v8a &amp; x86_64</span>
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.36-pad.2-immersive.4/Yosei-Mi-0.9.36.apk"><b>Download Yosei-Mi 0.9.36 APK</b></a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.36-pad.2-immersive.4">Release notes</a> ·
+  <a href="https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.36-pad.2-immersive.4/Yosei-Mi-0.9.36.apk.sha256">SHA-256 file</a>
 </p>
 
-<p align="center">
-  <b>On Xiaomi tablets, add “Yosei-Mi” to Game Space (游戏空间) after installation.</b>
-</p>
+## Install or update
 
----
+- **Tablet** — Android 10 (API 29) or later. A 64-bit device is recommended. Built-in Tailscale includes native libraries for `arm64-v8a` and `x86_64`.
+- **Mac** — Run [Yosei](https://yosei.app) on macOS. This release targets Mac version `0.9.36` (3500) and retains compatibility paths for `0.9.29`, `0.9.32` and `0.9.35`. Some features require a newer host.
+- **Upgrading from a previous release of this fork or Test32** — Save your work, choose **⋯ → Disconnect** on the tablet, then install the new APK over your existing copy. Keep the app installed to retain pairings and settings. Upstream Yosei Pad can be installed alongside Yosei-Mi and stores its own pairings.
 
-## What's changed
+1. Install the APK on your tablet. **On Xiaomi tablets, open Game Space (游戏空间) and add Yosei-Mi to the app list.**
+2. For the first pairing, connect both devices to the same local network. Open Yosei on your Mac and allow connections.
+3. Select the Mac on the tablet's home screen. If it doesn't appear, choose **＋ → Add by Address…** and enter the Mac's local address and port (default `7700`).
+4. Enter the six-digit pairing code shown on the Mac. Once connected, **tap with four fingers** or use **Android Back** to toggle the toolbars. Back dismisses an open panel or keyboard first.
 
-This fork builds on Yosei Pad `v0.9.29-pad.2` and adapts the display and controls for Xiaomi tablets.
+## Inside this release
 
-- **Fewer redundant UDP video retransmissions.** When the last packet of a frame arrives early, the client allows 8 ms for reordered packets to arrive before requesting missing ones. Retry intervals adapt to network latency. The client skips obsolete frames and delivers complete frames immediately.
-- **Support for Yosei 0.9.32 and 0.9.29 on Mac.** With UDP enabled, the client drops stale video frames and waits for a fresh keyframe before switching between TCP and UDP. The desktop toolbar shows which transport is carrying the video.
-- **Settings → About** now opens this fork on GitHub.
-- **Full screen by default.** Once the desktop appears, the Android status and navigation bars and both app toolbars hide automatically. Swipe from the edge to reveal the system bars temporarily.
-- **Toggle the toolbars.** Tap the desktop with **four fingers** or use the new **Android Back** shortcut. Repeat to hide the toolbars. Back dismisses the on-screen keyboard or session panel first when either is open.
-- **Proportional scaling.** The desktop scales to fit the remaining space and stays centered when the toolbars or keyboard appear. The cursor, touch input and drop targets share the same bounds. Black margins can appear to preserve the aspect ratio.
+The session sidebar and settings follow the layout of Yosei for iOS 1.1. Tap **the Mac’s name** at the top of the sidebar to open Connection and adjust picture quality. Back returns to the previous scroll position. Done closes the panel.
 
-On a Xiaomi Pad 6 Pro running Android 15, connected to Yosei `0.9.29` on Mac, the landscape desktop measured **2880 × 1800** full screen and **2512 × 1570** with both toolbars visible. Hiding them restored full screen. Both sizes kept the same 16∶10 aspect ratio.
+<table>
+  <tr>
+    <th width="28%">Session sidebar</th>
+    <th width="28%">Connection and quality</th>
+    <th width="44%">Display size per Mac</th>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/screenshots/mi-session.png"><img src="docs/screenshots/mi-session.png" width="100%" alt="Session sidebar" /></a></td>
+    <td valign="top"><a href="docs/screenshots/mi-connection.png"><img src="docs/screenshots/mi-connection.png" width="100%" alt="Connection and quality" /></a></td>
+    <td valign="top"><a href="docs/screenshots/mi-display-size.png"><img src="docs/screenshots/mi-display-size.png" width="100%" alt="Display size per Mac" /></a></td>
+  </tr>
+</table>
+
+These previews show the Chinese interface rendered by Android UI tests. Device names, addresses and latency are sample data. Select an image to enlarge it.
+
+## Desktop, touch and picture quality
+
+| Goal | Controls |
+| --- | --- |
+| Adjust text size | In **⋯ → Display Size**, tap the large A on the left for larger text or the small A on the right for more room. The center shows the size confirmed by the Mac. |
+| Save a layout for one Mac | On the home screen, open **⋯ → Mac Settings… → Display Size**. Pick one of five presets or enable **Show All Resolutions** to choose from a longer list. **Use General Setting** restores the shared preference. |
+| Switch input modes | Choose **Direct** or **Trackpad** under **⋯ → Touch**. Direct uses native touch when the host accepts it. This version improves event ordering during fast swipes, drags and releases. |
+| Use two screens | In **⋯ → Screens**, choose **Beside Your Mac** for an extended desktop or **Only This Screen** to work from the tablet. The iOS screen mirroring option is unavailable in this build. |
+| Move a window | On a regular desktop, choose **⋯ → Screens → Bring Windows Here**. The Mac manages the Dock and window placement. Full-screen apps and windows on other Spaces may stay where they are. |
+| Check Mac status | During a session, see **Settings → Mac** for battery and lid wake status. Compatible hosts also support **Lock After Disconnecting**. |
+
+### Picture quality by connection type
+
+Open **Mac Settings… → Picture Quality** to save separate profiles for local networks, USB, Tailscale and private VPNs. During a session, open **⋯ → the Mac’s name** and turn off **Automatic** under **Picture** to edit the active profile. Turning Automatic back on keeps your manual choices.
+
+| Setting | Options |
+| --- | --- |
+| Bit Rate | 1, 2, 4, 8, 15, 25, 40 or 60 Mbit/s |
+| Frame Rate | 120, 60, 30 or 15 fps |
+| Resolution | Full, Half When Moving or Half |
+| Color | Standard. 10-bit is available over a local network or USB with HEVC Main10 decoding support. |
+
+**Display Size changes the desktop layout. Resolution changes the video detail.** Use Display Size for larger text and Resolution for a sharper picture. Full still follows the capture size the Mac allows on that route. The 60 Mbit/s and 120 fps settings are ceilings. Actual rates vary with content and network conditions.
+
+Set the virtual display refresh rate separately in **Settings → Display Size**. At 120 Hz, unsupported sizes are disabled. Wait for the Mac to confirm one change before choosing another size.
+
+## Remote access and troubleshooting
+
+- **Built-in Tailscale** — Sign in under **Settings → Connection → Built-in Tailscale** and refresh the device list. It leaves the Android system VPN slot available.
+- **Standalone Tailscale** — Connect the VPN in the Tailscale app first. Under **Mac Settings… → Private VPN** for the paired Mac, save its Tailscale address and choose **Connect via Private VPN**. This uses the Private VPN picture profile. Check the Tailscale app for direct or relayed routing.
+
+| Situation | What to do |
+| --- | --- |
+| Check access before leaving home | Open the paired Mac’s **⋯ → Away from Home…** to check its configured remote route. **Test Away Connection** retries without starting a desktop session or falling back to the LAN. |
+| The session feels slow | Open **⋯ → the Mac’s name → Picture → Check Connection** to measure round-trip time. Use **View Connection Path** to inspect the transport. The latency check does not measure bandwidth. |
+| The picture freezes after the first frame | Wait for any display resize to finish. On supported hosts, tap **⋯ → the Mac’s name → Refresh Session** once. **Refresh Requested** means the request was queued. Check the picture to confirm recovery. |
+
+UDP video supports redundant recovery data, missing-fragment retransmission and keyframe recovery. The stream may switch to TCP as network conditions change. For persistent blur or lag, try Automatic and check latency on the current route.
+
+## Keyboard, audio and desktop previews
+
+- **Keyboard and shortcuts** — Use an external keyboard or mouse, a Chinese input method or custom shortcuts. The Mac’s home-screen menu also offers keyboard and trackpad or controller modes.
+- **Audio and clipboard** — Play sound on the tablet, the Mac or both. Enable microphone forwarding as needed. Clipboard sync supports text and images in both directions.
+- **Desktop previews** — Search settings for **Show Mac Preview**. When enabled, you can save the current view as that Mac’s cover. Turning previews off clears cached previews and wallpapers on the tablet.
+
+<details>
+<summary>Optional · Import wallpapers from your Mac over USB</summary>
+
+Enable **Show Mac Preview**, install Python 3 and Android Platform Tools on the Mac and connect the tablet with USB debugging authorized. Run the [wallpaper script](scripts/sync-wallpapers.command) from the root of the repository.
+
+```sh
+python3 scripts/sync-wallpapers.command --check
+python3 scripts/sync-wallpapers.command
+```
+
+The first command checks the Mac’s local Yosei cache. The second identifies the tablet and asks for confirmation before copying wallpaper images. The app matches them against desktop information from the host and uses a fallback transition when a wallpaper is missing.
+
+</details>
 
 ## Upstream screenshots (2520 × 1680)
 
-### Home, Multi-Device Grid, Built-in Tailscale & Settings
+<details>
+  <summary>View 12 images from upstream Yosei Pad. Some menus differ from the current Xiaomi build.</summary>
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/01-home-single.png" alt="Home Screen Device Card" />
-      <br /><sub><b>Home "Computers"</b> · Liquid Glass device card with live desktop preview</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/02-home-multi-grid.png" alt="Adaptive Multi-Device Grid" />
-      <br /><sub><b>Adaptive Multi-Device Grid</b> · 3 columns in landscape / 2 in portrait, smooth scrolling without clipping</sub>
-    </td>
+    <td width="50%"><img src="docs/screenshots/01-home-single.png" alt="Home Screen Device Card" /></td>
+    <td width="50%"><img src="docs/screenshots/02-home-multi-grid.png" alt="Adaptive Multi-Device Grid" /></td>
   </tr>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/04-builtin-tailscale.png" alt="Built-in Zero-Install Tailscale" />
-      <br /><sub><b>Built-in Tailscale (tsnet)</b> · Coexists with system VPN and auto-probes online Macs running Yosei</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/05-settings.png" alt="Searchable Liquid Glass Settings" />
-      <br /><sub><b>Searchable Liquid Glass Settings</b> · Noise XX encryption / UDP 7703 / Built-in Tailscale / Auto-Unlock</sub>
-    </td>
+    <td width="50%"><img src="docs/screenshots/04-builtin-tailscale.png" alt="Built-in Zero-Install Tailscale" /></td>
+    <td width="50%"><img src="docs/screenshots/05-settings.png" alt="Searchable Liquid Glass Settings" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/03-remote-desktop.png" alt="Low-Latency Retina Remote Desktop" /></td>
+    <td width="50%"><img src="docs/screenshots/06-session-panel.png" alt="Live Session Control Panel" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/10-app-switcher.png" alt="Mac App and Window Switcher" /></td>
+    <td width="50%"><img src="docs/screenshots/07-shortcuts-menu.png" alt="macOS Shortcuts Overlay" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/08-keyboard-ime.png" alt="macOS Modifier Keys and CJK IME" /></td>
+    <td width="50%"><img src="docs/screenshots/11-unlock1-auto-unlock.png" alt="Native unlock/1 Auto-Unlock" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/12-clarity-stress-test.png" alt="Retina Clarity and Color Grid Stress Test" /></td>
+    <td width="50%"><img src="docs/screenshots/09-gamepad-controller.png" alt="Built-in Virtual Gamepad" /></td>
   </tr>
 </table>
 
-### Remote Workspace Features
+</details>
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/03-remote-desktop.png" alt="Low-Latency Retina Remote Desktop" />
-      <br /><sub><b>Full-Screen Retina Remote Desktop</b> · Hardware low-latency HEVC 2520×1680 edge-to-edge rendering + native control bar</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/06-session-panel.png" alt="Live Session Control Panel" />
-      <br /><sub><b>Live Session Control Panel</b> · UDP 7703 latency &amp; FPS / Mic / 1260×840 scaling / Direct Touch &amp; Trackpad toggle</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/10-app-switcher.png" alt="Mac App and Window Switcher" />
-      <br /><sub><b>Mac App &amp; Window Switcher</b> · Liquid Glass app list with instant window switching</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/07-shortcuts-menu.png" alt="macOS Shortcuts Overlay" />
-      <br /><sub><b>Liquid Glass Shortcuts Menu</b> · One-tap ⌘C/V/F/S, Spotlight, and App Switcher</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/08-keyboard-ime.png" alt="macOS Modifier Keys and CJK IME" />
-      <br /><sub><b>Floating CJK IME + Per-App Shortcut Bar</b> · USB HID keycodes + CJK context prediction</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/11-unlock1-auto-unlock.png" alt="Native unlock/1 Auto-Unlock" />
-      <br /><sub><b>Native <code>unlock/1</code> Screen Auto-Unlock</b> · Zero plaintext passwords, backed by Android Keystore P-256 hardware security</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/12-clarity-stress-test.png" alt="Retina Clarity and Color Grid Stress Test" />
-      <br /><sub><b>Retina Clarity &amp; Color Stress Test</b> · High-density color grid and crisp small-font CJK rendering</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/09-gamepad-controller.png" alt="Built-in Virtual Gamepad" />
-      <br /><sub><b>Built-in Virtual Gamepad</b> · Xbox / DualSense skins, screen overlay, and controller-only mode</sub>
-    </td>
-  </tr>
-</table>
+## Signing and download verification
 
----
+Package `app.yosei.pad.immersive`, version `0.9.36-pad.2-immersive.4` (`versionCode 41`). Android 13 and later use the `CN=Eternallwy` certificate. Android 10 through 12L use the original signing certificate.
 
-## Key Features (Parity with Native iOS / iPadOS Yosei)
+Save the [APK](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.36-pad.2-immersive.4/Yosei-Mi-0.9.36.apk) and [SHA-256 file](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.36-pad.2-immersive.4/Yosei-Mi-0.9.36.apk.sha256) in the same directory. Run the following command there and look for `OK`.
 
-### 1. End-to-End Encryption & Low-Latency Audio/Video Streaming
-- **End-to-End Encryption Protocol**: `Noise_XX_25519_AESGCM_SHA256` handshake + 6-digit `CPace255` pairing + `DatagramCipher` (HKDF-SHA256 / AES-256-GCM with a 64-packet sliding replay window).
-- **UDP 7703 Hardware Low-Latency HEVC Retina Video**: Prefers Qualcomm/platform `low_latency` hardware HEVC decoders with decoupled input/output threads; strictly validates HVCC length prefixes, inline parameter sets, and paced NACK recovery to eliminate black screens and decode artifacts.
-- **Bidirectional 48 kHz Opus Audio**: Routes Mac audio to the tablet, Mac, or both, and streams the tablet's microphone back to the Mac.
-
-### 2. Native Keyboard & Mouse, CJK IME Prediction & Touch Gestures
-- **Complete USB HID Keycode Mapping**: Fully aligned with macOS `Yosei.app` v0.9.29 USB HID Usage IDs (Page `0x07`) and 5-bit modifier bitmask (`⌘ / ⌥ / ⌃ / ⇧ / Caps`), supporting external physical keyboards, custom shortcut bars, and quick-action menus.
-- **CJK-Safe Context-Preserving IME**: The soft-keyboard bridge preserves committed text context and supports accurate Backspace synchronization, ensuring smooth associative prediction (`联想`) and candidate selection with CJK IMEs such as WeType and Gboard.
-- **Dual Direct Touch & Trackpad Modes**: Supports 1–4 finger multitouch gestures (tap, two-finger right-click, three-finger middle-click/zoom, drag handoff), native hover and smooth scrolling for Bluetooth mice/trackpads, plus a built-in Xbox / DualSense on-screen virtual gamepad and test sandbox.
-
-### 3. Bidirectional Clipboard Sync & Cross-App Drag-and-Drop
-- **Two-Way Text & Image Sync**: Full implementation of the Yosei `0x05` / `0x08` (16 KiB stop-and-wait chunked transfer with ACK) clipboard protocol, with echo suppression for text and PNG images and ordered `⌘V` paste triggering on the Mac over TCP.
-- **Cross-App Drag-and-Drop Paste**: Uses `requestDragAndDropPermissions` and `FileProvider` to drag images or text directly from screenshots, galleries, or split-screen apps into Mac windows.
-
-### 4. Automatic Display Sizing & Window Auto-Fill
-- **Dynamic Resolution Adaptation**: Uses `currentWindowMetrics` on Android 11+ to compute accurate virtual display logical point dimensions, dynamically reflowing via `t="canvas"` on orientation changes or split-screen resizes.
-- **Auto-Fill Windows on Reconnect**: Aligns with the Mac `t="follow"` (`fill,caret,context`) control protocol so Mac windows automatically fill the tablet viewport upon reconnecting.
-
-### 5. Zero-Install Built-in Tailscale (`tsnet`) & Service Probing
-- **Pure Userspace WireGuard**: Ships with prebuilt Go `tailscale.com/tsnet` native libraries (`arm64-v8a` / `x86_64`, fully compliant with Android 15/16/17 **16 KB ELF page alignment**)—no standalone Tailscale app required, and no Android `VpnService` slot occupied (coexists cleanly with system proxy VPNs).
-- **Smart Yosei Service Probing & Host-Key Deduplication**: Performs lightweight background Noise XX `msg1 → msg2` probes only against online Macs on your Tailnet (never triggering Mac pairing popups). Home "Computers" displays only Macs actively running Yosei, automatically merges them with LAN-paired hosts by static public key, and supports automatic failover when away from home; Settings retains full diagnostic status for all Tailnet peers.
-
-### 6. Native `unlock/1` Lock Detection & Mac Auto-Unlock
-- **Zero False Positives via Native Protocol**: Integrates with Mac Yosei v0.9.29's native `unlock/1` (`yosei.unlock.v1`) lock-state reporting and challenge-response unlock protocol—macOS accurately detects the lock screen and injects credentials securely via VirtualHID, never risking typing a password into a foreground app window.
-- **Zero Plaintext Passwords with Hardware-Backed Keys**: The tablet never stores plaintext Mac passwords. During initial setup, macOS verifies and stores the password encrypted in `macOS Keychain`, while Android stores only a per-Mac **ECDSA P-256 (`secp256r1`)** signing key inside Android Keystore (TEE / StrongBox) and an `AES-256-GCM`-wrapped rotating split token. Works over both LAN and Tailscale with a top one-tap unlock pill prompt.
-
-### 7. iOS 26 Liquid Glass Tablet UI
-- AGSL spherical-lens refraction and chromatic dispersion glass effects (`LiquidGlass.kt`), a pure-vector SF-style icon set (`YoseiIcons.kt`), adaptive/monochrome launcher icons matching macOS `Yosei.app`, a responsive multi-column Home device grid (`LazyVerticalGrid`), and a built-in searchable Settings sheet.
-
----
-
-## Installation
-
-**[Download Yosei-Mi 0.9.32 APK (UDP improvements)](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk)** · [Release notes](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/tag/v0.9.32-pad.2-immersive.3) · [SHA-256 checksum](https://github.com/Eternallwy/yosei-pad-for-xiaomi/releases/download/v0.9.32-pad.2-immersive.3/Yosei-Mi-0.9.32-UDP.apk.sha256)
-
-**Disconnect any active session, then install over the previous release or test build from this repository to keep your pairings and settings.** Android 13 and later use the new `CN=Eternallwy` certificate. Android 10–12L continue to use the previous certificate.
-
-1. Open the downloaded APK on your tablet to install **Yosei-Mi**.
-2. **On Xiaomi tablets, open Game Space (游戏空间) and add “Yosei-Mi” to the app list.**
-3. Open **Yosei-Mi** and select your Mac. The first time you connect, enter the pairing code shown on your Mac.
-
-You can install Yosei-Mi (`app.yosei.pad.immersive`) alongside the original. Each app keeps its own settings and pairings.
-
-[GuangYiDing's releases](https://github.com/GuangYiDing/yosei-pad/releases/latest) provide the upstream APK without this fork's immersive changes.
-
-- **Android Requirements**: Android 10 (API 29) or later, compatible with Android 15/16/17 16 KB page-size devices.
-- **Mac Requirements**: macOS running [Yosei.app](https://yosei.app) `0.9.29` or `0.9.32`.
-
----
-
-## Building & Verification
-
-```bash
-# 0. Enable the repo pre-commit verification hook (run once per clone)
-git config core.hooksPath .githooks
-
-# 1. Run the full mandatory verification gate (invariants + JVM unit tests + Go vet/race + Android Lint + Debug APK)
-./scripts/verify.sh
-
-# 2. Run the fast pre-commit check (invariants + JVM unit tests + Go vet/race)
-./scripts/verify.sh --fast
-
-# 3. Rebuild the built-in Go tsnet native library (requires Go + Android NDK; 16 KB page-alignment flags included)
-./scripts/build-tsnet.sh
+```sh
+shasum -a 256 -c Yosei-Mi-0.9.36.apk.sha256
 ```
 
-### Building a Signed Release APK
+## Build locally
 
-Provide signing credentials via environment variables (**never commit `.jks` files or passwords to the repository**):
+Use JDK 21, Android SDK Platform 37, Gradle 9.4.1 and the Go version in [go.mod](tsnet-android/go.mod). The built-in Tailscale libraries are included. Install the Android NDK and run `./scripts/build-tsnet.sh` if you change the Go bridge.
 
-```bash
-export YOSEI_RELEASE_STORE_FILE="$HOME/.android/yosei-pad-release.jks"
-export YOSEI_RELEASE_STORE_PASSWORD="..."
-export YOSEI_RELEASE_KEY_ALIAS="yosei-pad"
-export YOSEI_RELEASE_KEY_PASSWORD="..."
-
+```sh
+git config core.hooksPath .githooks
+./scripts/verify.sh --fast
+./scripts/verify.sh
 gradle :app:assembleRelease
 ```
 
----
+The fast check runs project invariants, JVM tests and Go checks. Full verification adds Android Lint and a debug build. Release outputs are in `app/build/outputs/apk/release/`. For your own signing key, set `YOSEI_RELEASE_STORE_FILE`, `YOSEI_RELEASE_STORE_PASSWORD`, `YOSEI_RELEASE_KEY_ALIAS` and `YOSEI_RELEASE_KEY_PASSWORD` in the environment. Keep keys and passwords out of Git. Builds signed with a different key cannot update this repository’s APK in place.
 
-## Project Structure
-
-- `app/src/main/java/app/yosei/pad/crypto/` — `Curve25519`, `NoiseXX`, `CPace255`, `DatagramCipher`, `PairingStore`
-- `app/src/main/java/app/yosei/pad/protocol/` — `YoseiWire`, `YoseiSession`, `YoseiUdpTransport`, `ClipboardTransferEngine`, `MacDiscovery`
-- `app/src/main/java/app/yosei/pad/media/` — `HevcVideoDecoder`, `OpusAudioPlayer`, `OpusMicStreamer`
-- `app/src/main/java/app/yosei/pad/input/` — `MacKeyMap` (USB HID), `TouchInputController`, `GamepadController`, `AppShortcuts`, `CustomKeyStore`
-- `app/src/main/java/app/yosei/pad/tailnet/` — `BuiltInTailnetManager`, `TsnetNative`
-- `app/src/main/java/app/yosei/pad/ui/` — `HomeScreen`, `RemoteDesktopScreen`, `SettingsSheet`, `LiquidGlass`, `PadUiLogic`, `YoseiIcons`
-- `tsnet-android/` — Go `tailscale.com/tsnet` c-shared bridge and JNI glue layer
-
-See [AGENTS.md](AGENTS.md) for full engineering standards and mandatory project invariants.
-
----
+[Android source](app/src/main/java/app/yosei/pad) · [Built-in Tailscale](tsnet-android) · [Build and verification scripts](scripts) · [Engineering guide](AGENTS.md) · [Community](https://linux.do)
 
 ## Acknowledgments
 
-Thank you to [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) for open-sourcing **Yosei Pad** and bringing remote Mac access to Android tablets.
+Thank you to Tomas Truben for creating [Yosei](https://yosei.app), the remote workspace for Mac.
+
+Special thanks to [GuangYiDing](https://github.com/GuangYiDing/yosei-pad) for open-sourcing **Yosei Pad**. Yosei-Mi builds on `v0.9.29-pad.2` and carries forward the Android client, connection protocol and interaction design.
