@@ -38,6 +38,7 @@ object YoseiWire {
     const val TAG_CAMERA_PARAM_SETS: Byte = 0x06
     const val TAG_CAMERA_FRAME: Byte = 0x07
     const val TAG_CLIPBOARD_CHUNK: Byte = 0x08
+    const val TAG_WALLPAPER: Byte = 0x09
     const val TAG_CONTROL: Byte = 0x10
     const val TAG_HANDSHAKE: Byte = 0x30
     const val TAG_AUTH: Byte = 0x31
@@ -66,7 +67,7 @@ object YoseiWire {
 
     // Keep the 0.9.29 comma-separated entries intact. The 0.9.32 desktop
     // receiver looks for an exact, space-delimited token in Control.knows.
-    private const val UDP_VIDEO_CAPABILITIES = "$FULL_CAPABILITIES, udpStaleDrop"
+    private const val UDP_VIDEO_CAPABILITIES = "$FULL_CAPABILITIES, udpStaleDrop frameParity"
 
     private val sbTL = ThreadLocal.withInitial { StringBuilder(160) }
 
@@ -369,7 +370,10 @@ object YoseiWire {
         val sendMicros: Long,
         val hvccData: ByteArray,
         val paramSets: List<ByteArray> = emptyList()
-    )
+    ) {
+        // Local monotonic time attached before handoff. Never part of the wire format.
+        internal var udpRecoveredUs: Long? = null
+    }
 
     data class DecodedAudioPacket(
         val ptsMicros: Long,
@@ -697,7 +701,7 @@ object YoseiWire {
     fun buildScreenEdgeControl(edge: String, action: String): JSONObject = JSONObject().apply {
         put("t", "screenEdge")
         put("kind", edge)   // "menuBar" | "dock"
-        put("msg", action)  // "reveal" | "toggle" | "hide"
+        put("msg", action)  // "reveal" | "toggle" | "hide" | "edgeTap" (3497 with screenEdgeState)
     }
 
     fun buildAudioDestinationControl(dest: AudioDestination): JSONObject = JSONObject().apply {
@@ -892,14 +896,19 @@ object YoseiWire {
         put("kind", kind)
     }
 
-    fun buildKeyframeRequest(): JSONObject = JSONObject().apply {
+    fun buildKeyframeRequest(udpLoss: Boolean = false): JSONObject = JSONObject().apply {
         put("t", "keyframe")
+        // Mac 3500 +336c30 reads Control.msg. "loss" checks liveAtomic;
+        // surface/decoder/probe requests must remain unqualified.
+        if (udpLoss) put("msg", "loss")
     }
 
     fun buildPingControl(t0Micros: Long): JSONObject = JSONObject().apply {
         put("t", "ping")
         put("t0", t0Micros)
     }
+
+    internal fun buildRefreshControl(): JSONObject = JSONObject().put("t", "refresh")
 
     fun buildByeControl(): JSONObject = JSONObject().apply {
         put("t", "bye")
@@ -914,7 +923,8 @@ object YoseiWire {
         val setUp: Boolean = false,
         val why: String? = null,
         val account: String? = null,
-        val away: Boolean = false
+        val away: Boolean = false,
+        val reportedLock: Boolean? = null
     )
 
     data class UnlockWireResult(
@@ -989,7 +999,8 @@ object YoseiWire {
                 setUp = o.optBoolean("setUp", false),
                 why = o.optString("why", "").takeIf { it.isNotBlank() },
                 account = o.optString("account", "").takeIf { it.isNotBlank() },
-                away = o.optBoolean("away", false)
+                away = o.optBoolean("away", false),
+                reportedLock = o.opt("locked") as? Boolean
             )
         } catch (_: Exception) {
             null

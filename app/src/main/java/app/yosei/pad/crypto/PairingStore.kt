@@ -2,6 +2,7 @@ package app.yosei.pad.crypto
 
 import android.content.Context
 import android.util.Base64
+import app.yosei.pad.protocol.MacEndpoint
 import app.yosei.pad.tailnet.BuiltInTailnetManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +15,8 @@ data class PairedMac(
     val model: String = "",
     val tailscaleHost: String = "",
     val tailscaleDns: String = "",
-    val lastSeenMs: Long = System.currentTimeMillis()
+    val lastSeenMs: Long = System.currentTimeMillis(),
+    val privateVpn: MacEndpoint? = null
 ) {
     val publicKeyBytes: ByteArray
         get() = Base64.decode(keyBase64, Base64.DEFAULT)
@@ -61,7 +63,8 @@ class PairingStore(context: Context) {
                             model = o.optString("model", ""),
                             tailscaleHost = o.optString("tailscaleHost", ""),
                             tailscaleDns = o.optString("tailscaleDns", ""),
-                            lastSeenMs = o.optLong("lastSeenMs", 0L)
+                            lastSeenMs = o.optLong("lastSeenMs", 0L),
+                            privateVpn = MacEndpoint.parse(o.optString("vpnHost", ""), o.optString("vpnPort", ""))
                         )
                     )
                 }
@@ -114,7 +117,8 @@ class PairingStore(context: Context) {
                 model = mergedModel,
                 tailscaleHost = mergedTsHost,
                 tailscaleDns = mergedTsDns,
-                lastSeenMs = System.currentTimeMillis()
+                lastSeenMs = System.currentTimeMillis(),
+                privateVpn = existing?.privateVpn
             )
         )
         persistList(current)
@@ -138,6 +142,15 @@ class PairingStore(context: Context) {
         persistList(list)
     }
 
+    /** Never rewrite a LAN endpoint or built-in Tailscale discovery when editing a system VPN. */
+    @Synchronized
+    fun setPrivateVpn(key: String, address: MacEndpoint?): Boolean {
+        val saved = listPairedMacs()
+        if (key.isBlank() || saved.none { it.keyBase64 == key }) return false
+        persistList(saved.map { if (it.keyBase64 == key) it.copy(privateVpn = address) else it })
+        return true
+    }
+
     @Synchronized
     fun removePairedMac(keyBase64: String) {
         val updated = listPairedMacs().filterNot { it.keyBase64 == keyBase64 }
@@ -153,6 +166,10 @@ class PairingStore(context: Context) {
                     put("name", m.name)
                     put("host", m.host)
                     put("port", m.port)
+                    m.privateVpn?.let {
+                        put("vpnHost", it.host)
+                        put("vpnPort", it.port)
+                    }
                     put("model", m.model)
                     put("tailscaleHost", m.tailscaleHost)
                     put("tailscaleDns", m.tailscaleDns)

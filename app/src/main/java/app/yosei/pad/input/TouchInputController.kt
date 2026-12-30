@@ -2,8 +2,16 @@ package app.yosei.pad.input
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
+import app.yosei.pad.protocol.NativeContacts
+import app.yosei.pad.protocol.NativeCursorMode
+import app.yosei.pad.protocol.NativeSample
+import app.yosei.pad.protocol.NativeTouchChannel
 import app.yosei.pad.protocol.YoseiWire
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -51,15 +59,30 @@ class TouchInputController(
     private val onHapticTick: (() -> Unit)? = null,
     private val sendRawInput: ((ByteArray) -> Unit)? = null,
     private val sendUdpInput: ((ByteArray) -> Unit)? = null,
-    private val getFrontAppBundleId: (() -> String?)? = null
+    private val getFrontAppBundleId: (() -> String?)? = null,
+    private val nativeTouch: NativeTouchChannel? = null
 ) {
+    internal val nativeCursorMode: StateFlow<NativeCursorMode> =
+        nativeTouch?.cursorMode ?: MutableStateFlow(NativeCursorMode.INACTIVE)
+
     var mode: TouchMode = TouchMode.TRACKPAD
+        set(value) {
+            if (field != value) {
+                cancelActiveGestures()
+                nativeTouch?.inputModeChanged()
+            }
+            field = value
+        }
     var trackpadSpeed: Double = 1.45
     var scrollSpeed: Double = 1.15
     var naturalScrolling: Boolean = true
     var holdForSecondaryClick: Boolean = true
     var pinchTarget: PinchTarget = PinchTarget.MAC_APP
     var directTouchWhenMouseConnected: Boolean = false
+        set(value) {
+            if (field != value) nativeTouch?.inputModeChanged()
+            field = value
+        }
 
     var cursorX: Double = 0.5
         private set
@@ -68,6 +91,7 @@ class TouchInputController(
 
     @Volatile private var lastLocalMoveMs: Long = 0L
     private var mouseButtonPressedViaTouch = false
+    private var stylusPressed = false
     private var mouseGenericPressedButton: Int? = null
 
     /**
@@ -109,6 +133,7 @@ class TouchInputController(
 
     // Two-finger state + double-tap Smart Zoom delay (§6.4)
     private var twoFingerActive = false
+    private var scrollOpen = false
     private var twoFingerMoved = false
     private var lastMidX = 0f
     private var lastMidY = 0f
@@ -124,6 +149,9 @@ class TouchInputController(
     private var threeMoved = false
     private var threeDownMs = 0L
     private var lastThreeFingerTapMs = 0L
+    private val spacesSwipe = SpacesSwipe { kind, dx, vx ->
+        sendControl(YoseiWire.buildSpacesGestureControl(kind, dx, vx))
+    }
 
     // Four-finger state (tap = toggle controls, swipe L/R = switch Mac App)
     private var fourFingerActive = false
@@ -139,6 +167,9 @@ class TouchInputController(
         val isPen = event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                if (isPen || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
+                    event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+                ) nativeTouch?.pointerInput()
                 cursorX = nx
                 cursorY = ny
                 lastLocalMoveMs = System.currentTimeMillis()
@@ -169,6 +200,7 @@ class TouchInputController(
         val ny = (event.y / viewHeight).toDouble().coerceIn(0.0, 1.0)
         when (event.actionMasked) {
             MotionEvent.ACTION_SCROLL -> {
+                nativeTouch?.pointerInput()
                 val dir = if (naturalScrolling) 1.0 else -1.0
                 val dx = event.getAxisValue(MotionEvent.AXIS_HSCROLL).toDouble() * 36.0 * scrollSpeed * dir
                 val dy = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble() * 36.0 * scrollSpeed * dir
@@ -176,6 +208,7 @@ class TouchInputController(
                 return true
             }
             MotionEvent.ACTION_BUTTON_PRESS -> {
+                nativeTouch?.pointerInput()
                 // Some Android devices / ColorOS route mouse secondary/tertiary clicks here without ACTION_DOWN.
                 if (!mouseButtonPressedViaTouch) {
                     val btn = resolveMouseButton(event.actionButton, event.buttonState)
@@ -205,13 +238,183 @@ class TouchInputController(
     internal fun isEffectiveDirectTouch(forceTrackpad: Boolean = false): Boolean =
         !forceTrackpad && (mode == TouchMode.DIRECT || (directTouchWhenMouseConnected && isMouseConnected()))
 
+    private fun finishTwoFingerInput() {
+        if (magnifying) {
+            magnifying = false
+            sendControl(YoseiWire.buildMagnifyControl("end", cursorX, cursorY, 0.0))
+        }
+        if (scrollOpen) {
+            scrollOpen = false
+            sendControl(YoseiWire.buildScrollControl(cursorX, cursorY, 0.0, 0.0, "end"))
+        }
+    }
+
+    /** Call on the UI thread before leaving the desktop, even if Android omitted ACTION_CANCEL. */
+    fun cancelActiveGestures() {
+        cancelNativeTouch()
+        cancelTimers()
+        cancelTwoFingerTap()
+        lastTwoFingerTapMs = 0L
+        lastThreeFingerTapMs = 0L
+        spacesSwipe.cancel()
+        finishTwoFingerInput()
+        if (isDragging || mouseButtonPressedViaTouch || mouseGenericPressedButton != null) {
+            sendControl(YoseiWire.buildPointerControl(
+                "up", cursorX, cursorY, mouseGenericPressedButton ?: activeButton, getStickyMods(),
+                pen = stylusPressed, pressure = if (stylusPressed) 0.0 else null
+            ))
+        }
+        mouseButtonPressedViaTouch = false
+        stylusPressed = false
+        mouseGenericPressedButton = null
+        isDragging = false
+        secondFingerAssistActive = false
+        twoFingerActive = false
+        threeFingerActive = false
+        fourFingerActive = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        setPointerLifted(false)
+    }
+
+    private var nativeGesture: NativeTouchChannel.Gesture? = null
+    internal val hasNativeGesture: Boolean get() = nativeGesture != null
+    private var nativeViewport: NativeTouchViewport? = null
+    private var loggedFitChange = false
+    private var nativeFourAt = -1L
+    private var nativeFourX = 0f
+    private var nativeFourY = 0f
+    private val fingerBeat = object : Runnable {
+        override fun run() {
+            if (nativeGesture?.beat() == true) handler?.postDelayed(this, 200L)
+            else cancelNativeTouch()
+        }
+    }
+
+    internal fun cancelNativeTouch() {
+        if (nativeGesture == null) return
+        handler?.removeCallbacks(fingerBeat)
+        nativeGesture?.finish(cancel = true)
+        nativeGesture = null
+        nativeViewport = null
+        nativeFourAt = -1L
+    }
+
+    /** Surface callbacks can precede or follow the first MOVE in the resized view. */
+    internal fun onNativeSurfaceSizeChanged(width: Int, height: Int) {
+        val anchor = nativeViewport ?: return
+        if (!fits(anchor, width, height)) cancelNativeTouch()
+    }
+
+    private fun fits(anchor: NativeTouchViewport, width: Int, height: Int): Boolean {
+        if (width == anchor.width && height == anchor.height) return true
+        val keep = anchor.accepts(width, height)
+        if (!keep || !loggedFitChange) {
+            Log.i("YoseiSession", "Test29 native fit kept=$keep dw=${width - anchor.width} dh=${height - anchor.height}")
+            loggedFitChange = true
+        }
+        return keep
+    }
+
+    private fun contacts(event: MotionEvent, width: Int, height: Int, anchor: NativeTouchViewport): String? {
+        if (!fits(anchor, width, height)) return null
+        for (i in 0 until event.pointerCount) {
+            if (event.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) return null
+        }
+        return NativeContacts.snapshot(event.pointerCount, -1, anchor.width, anchor.height,
+            { event.getPointerId(it) }, { anchor.x(event.getX(it), width) }, { anchor.y(event.getY(it), height) })
+    }
+
+    // MotionEvent time and System.nanoTime use the Android uptime clock.
+    // Use the latest real position in a batch, never replay an old path at
+    // callback speed. Keep the same fitted origin across video size changes.
+    private fun MotionEvent.sample(width: Int, height: Int, anchor: NativeTouchViewport): NativeSample {
+        val us = if (android.os.Build.VERSION.SDK_INT >= 34) eventTimeNanos / 1000L else eventTime * 1000L
+        val side = minOf(anchor.width, anchor.height).toFloat()
+        return NativeSample(us, anchor.x(x, width) / side, anchor.y(y, height) / side, historySize)
+    }
+
+    // Ownership is chosen exactly once on DOWN. Dropping a grant, changing the
+    // surface or cancelling a finger consumes the tail without synthesizing a tap.
+    private fun routeNative(event: MotionEvent, width: Int, height: Int, forceTrackpad: Boolean): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            cancelNativeTouch()
+            val channel = nativeTouch ?: return false
+            if (!isEffectiveDirectTouch(forceTrackpad) || mode == TouchMode.LAPTOP_SPLIT ||
+                getStickyMods() != 0L || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return false
+            if (activePointerId != MotionEvent.INVALID_POINTER_ID) cancelActiveGestures()
+            val anchor = NativeTouchViewport(width, height)
+            val snapshot = contacts(event, width, height, anchor) ?: return false
+            nativeGesture = channel.begin(snapshot, event.sample(width, height, anchor)) ?: return false
+            cancelTimers()
+            cancelTwoFingerTap()
+            lastTwoFingerTapMs = 0L
+            lastThreeFingerTapMs = 0L
+            nativeViewport = anchor
+            loggedFitChange = false
+            handler?.postDelayed(fingerBeat, 200L)
+            return true
+        }
+        val gesture = nativeGesture ?: return false
+        val anchor = nativeViewport
+        val snapshot = anchor?.let { contacts(event, width, height, it) }
+        val accepted = when {
+            forceTrackpad || snapshot == null -> false
+            event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_POINTER_UP -> {
+                val partial = event.actionMasked == MotionEvent.ACTION_POINTER_UP
+                if (partial != (event.pointerCount > 1)) false
+                else gesture.lift(snapshot, (SystemClock.uptimeMillis() - event.eventTime).coerceAtLeast(0L),
+                    event.actionIndex, event.sample(width, height, anchor))
+            }
+            else -> gesture.update(snapshot, move = event.actionMasked == MotionEvent.ACTION_MOVE,
+                sample = event.sample(width, height, anchor))
+        }
+        if (!accepted) {
+            cancelNativeTouch()
+            return true
+        }
+        // Keep the Pad's local four-finger controls shortcut. No pointer, scroll,
+        // magnify, Cmd-Tab, window raise or Spaces command is echoed to the Mac.
+        if (event.pointerCount == 4 && event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            nativeFourAt = event.eventTime
+            nativeFourX = event.x
+            nativeFourY = event.y
+        }
+        if (event.pointerCount > 4 || (event.pointerCount == 4 &&
+                (abs(event.x - nativeFourX) > 25f || abs(event.y - nativeFourY) > 25f))) nativeFourAt = -1L
+        if (event.actionMasked == MotionEvent.ACTION_UP) {
+            handler?.removeCallbacks(fingerBeat)
+            nativeGesture = null
+            nativeViewport = null
+            if (nativeFourAt >= 0L && event.eventTime - nativeFourAt in 0L until 380L) {
+                onHapticTick?.invoke()
+                onToggleControls?.invoke()
+            }
+            nativeFourAt = -1L
+        }
+        return true
+    }
+
     fun onTouchEvent(
         event: MotionEvent,
         viewWidth: Int,
         viewHeight: Int,
         forceTrackpad: Boolean = false
     ): Boolean {
-        if (viewWidth <= 0 || viewHeight <= 0) return false
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL ||
+            (event.actionMasked == MotionEvent.ACTION_POINTER_UP &&
+                android.os.Build.VERSION.SDK_INT >= 33 && event.flags and MotionEvent.FLAG_CANCELED != 0)
+        ) {
+            cancelActiveGestures()
+            return true
+        }
+        if (viewWidth <= 0 || viewHeight <= 0) {
+            cancelActiveGestures()
+            return false
+        }
+        if (routeNative(event, viewWidth, viewHeight, forceTrackpad)) return true
+        // Physical pointers, explicit trackpad and local fallback gestures own
+        // the cursor until another native DOWN. A late Mac bitmap does not.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) nativeTouch?.pointerInput()
         val toolType = event.getToolType(0)
         val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS
         val isMouse = toolType == MotionEvent.TOOL_TYPE_MOUSE
@@ -220,11 +423,14 @@ class TouchInputController(
             return handleStylusOrMouse(event, viewWidth, viewHeight, isStylus)
         }
 
+        // Ignore the tail of a gesture cancelled by the activity or the system.
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && activePointerId == MotionEvent.INVALID_POINTER_ID) return true
         val effectiveDirect = isEffectiveDirectTouch(forceTrackpad)
         val pointerCount = event.pointerCount
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (activePointerId != MotionEvent.INVALID_POINTER_ID) cancelActiveGestures()
                 cancelTimers()
                 activePointerId = event.getPointerId(0)
                 downX = event.x
@@ -273,6 +479,7 @@ class TouchInputController(
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 cancelLongPress()
+                if (fourFingerActive || (threeFingerActive && pointerCount < 4)) return true
 
                 // Hand-off Drag (§8.6): if already dragging, adding a 2nd finger seamlessly takes over drag!
                 if (isDragging) {
@@ -313,20 +520,27 @@ class TouchInputController(
                         lastLocalMoveMs = System.currentTimeMillis()
                         sendPointer("move", cursorX, cursorY, mods = getStickyMods())
                     }
+                    scrollOpen = true
                     sendControl(YoseiWire.buildScrollControl(cursorX, cursorY, 0.0, 0.0, "begin"))
                 } else if (pointerCount == 3) {
-                    if (twoFingerActive) {
-                        sendControl(YoseiWire.buildScrollControl(cursorX, cursorY, 0.0, 0.0, "end"))
-                        twoFingerActive = false
-                    }
+                    cancelSecondFingerHold()
+                    secondFingerAssistActive = false
+                    cancelTwoFingerTap()
+                    lastTwoFingerTapMs = 0L
+                    finishTwoFingerInput()
+                    twoFingerActive = false
+                    setPointerLifted(false)
                     threeFingerActive = true
                     threeGestureFired = false
                     threeMoved = false
                     threeDownMs = System.currentTimeMillis()
                     threeStartX = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f
                     threeStartY = (event.getY(0) + event.getY(1) + event.getY(2)) / 3f
+                    spacesSwipe.start(viewWidth, event.eventTime)
                 } else if (pointerCount >= 4) {
+                    spacesSwipe.cancel()
                     threeFingerActive = false
+                    lastThreeFingerTapMs = 0L
                     fourFingerActive = true
                     fourGestureFired = false
                     fourMoved = false
@@ -354,26 +568,22 @@ class TouchInputController(
                     val dx = cx - threeStartX
                     val dy = cy - threeStartY
                     if (hypot(dx.toDouble(), dy.toDouble()) > 22.0) threeMoved = true
-                    val threshold = 88f
-                    if (abs(dx) > threshold || abs(dy) > threshold) {
+                    spacesSwipe.move(dx, dy, event.eventTime)
+                    if (!spacesSwipe.active && abs(dy) > 88f && abs(dy) > abs(dx)) {
+                        spacesSwipe.cancel()
                         threeGestureFired = true
                         onHapticTick?.invoke()
-                        if (abs(dy) > abs(dx)) {
-                            if (dy < 0) {
-                                sendControl(YoseiWire.buildMediaControl("missionControl"))
-                            } else {
-                                val frontBundle = getFrontAppBundleId?.invoke()?.takeIf { it.isNotBlank() }
-                                if (frontBundle != null) {
-                                    sendControl(YoseiWire.buildExposeControl(frontBundle))
-                                } else {
-                                    // Fallback when front app bundleId is not yet populated: macOS App Exposé (Ctrl+Down)
-                                    sendControl(YoseiWire.buildKeyControl(MacKeyMap.KVK_DOWN_ARROW, down = true, mods = MacKeyMap.MOD_CONTROL))
-                                    sendControl(YoseiWire.buildKeyControl(MacKeyMap.KVK_DOWN_ARROW, down = false, mods = MacKeyMap.MOD_CONTROL))
-                                }
-                            }
+                        if (dy < 0) {
+                            sendControl(YoseiWire.buildMediaControl("missionControl"))
                         } else {
-                            YoseiWire.buildSpacesSwitchSequence(if (dx > 0) "left" else "right")
-                                .forEach { sendControl(it) }
+                            val frontBundle = getFrontAppBundleId?.invoke()?.takeIf { it.isNotBlank() }
+                            if (frontBundle != null) {
+                                sendControl(YoseiWire.buildExposeControl(frontBundle))
+                            } else {
+                                // Fallback when front app bundleId is not yet populated: macOS App Exposé (Ctrl+Down)
+                                sendControl(YoseiWire.buildKeyControl(MacKeyMap.KVK_DOWN_ARROW, down = true, mods = MacKeyMap.MOD_CONTROL))
+                                sendControl(YoseiWire.buildKeyControl(MacKeyMap.KVK_DOWN_ARROW, down = false, mods = MacKeyMap.MOD_CONTROL))
+                            }
                         }
                     }
                 } else if (twoFingerActive && pointerCount >= 2) {
@@ -467,6 +677,16 @@ class TouchInputController(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
+                if (threeFingerActive && pointerCount == 3 && !threeGestureFired) {
+                    val dx = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f - threeStartX
+                    val dy = (event.getY(0) + event.getY(1) + event.getY(2)) / 3f - threeStartY
+                    if (hypot(dx.toDouble(), dy.toDouble()) > 22.0) threeMoved = true
+                    if (spacesSwipe.finish(dx, dy, event.eventTime)) onHapticTick?.invoke()
+                    // Retain ownership until the final UP so the trailing
+                    // fingers cannot start a scroll, a tap or a new drag.
+                    threeGestureFired = threeMoved
+                    return true
+                }
                 // Hand-off Drag: if the active finger lifts while another finger remains, transfer seamlessly!
                 if (isDragging && pointerCount >= 2) {
                     val upIdx = event.actionIndex
@@ -500,18 +720,14 @@ class TouchInputController(
                 }
 
                 if (twoFingerActive && pointerCount == 2) {
-                    if (magnifying) {
-                        sendControl(YoseiWire.buildMagnifyControl("end", cursorX, cursorY, 0.0))
-                        magnifying = false
-                    }
-                    sendControl(YoseiWire.buildScrollControl(cursorX, cursorY, 0.0, 0.0, "end"))
+                    finishTwoFingerInput()
                     if (!twoFingerMoved && (System.currentTimeMillis() - downTimeMs) < 340L) {
                         handleTwoFingerTapWithSmartZoomDelay()
                     }
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 cancelLongPress()
                 cancelSecondFingerHold()
 
@@ -523,6 +739,8 @@ class TouchInputController(
                     }
                     fourFingerActive = false
                 } else if (threeFingerActive) {
+                    spacesSwipe.cancel()
+                    if (threeMoved || threeGestureFired) lastThreeFingerTapMs = 0L
                     if (!threeMoved && !threeGestureFired && (now - threeDownMs) < 380L) {
                         if (now - lastThreeFingerTapMs < 360L) {
                             // 3-finger double tap -> toggle viewport zoom & minimap (§6.1)
@@ -538,13 +756,7 @@ class TouchInputController(
                     }
                     threeFingerActive = false
                 } else if (twoFingerActive) {
-                    if (magnifying) {
-                        sendControl(YoseiWire.buildMagnifyControl("end", cursorX, cursorY, 0.0))
-                        magnifying = false
-                    }
-                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                        sendControl(YoseiWire.buildScrollControl(cursorX, cursorY, 0.0, 0.0, "end"))
-                    }
+                    finishTwoFingerInput()
                     twoFingerActive = false
                 } else if (isDragging) {
                     sendControl(YoseiWire.buildPointerControl("up", cursorX, cursorY, button = activeButton, mods = getStickyMods()))
@@ -629,15 +841,19 @@ class TouchInputController(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 mouseButtonPressedViaTouch = true
+                stylusPressed = isStylus
                 mouseGenericPressedButton = null
                 activeButton = button
                 sendControl(YoseiWire.buildPointerControl("down", nx, ny, button, mods, isStylus, pressure, tilt, azimuth))
             }
             MotionEvent.ACTION_MOVE -> {
+                if (!mouseButtonPressedViaTouch) return true
                 sendPointer("drag", nx, ny, activeButton, mods, isStylus, pressure, tilt, azimuth)
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                if (!mouseButtonPressedViaTouch) return true
                 mouseButtonPressedViaTouch = false
+                stylusPressed = false
                 mouseGenericPressedButton = null
                 sendControl(YoseiWire.buildPointerControl("up", nx, ny, activeButton, mods, isStylus, 0.0, tilt, azimuth))
             }

@@ -3,12 +3,15 @@ package app.yosei.pad.protocol
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.AtomicFile
+import androidx.core.content.edit
 import java.io.File
 import java.io.FileOutputStream
 
 data class MacPreviewSnapshot(
     val bitmap: Bitmap,
-    val savedAtMs: Long
+    val savedAtMs: Long,
+    val pinned: Boolean = false
 )
 
 /**
@@ -22,25 +25,63 @@ class MacPreviewStore(context: Context) {
     private fun safeKey(macId: String): String =
         macId.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
 
-    fun savePreview(macId: String, bitmap: Bitmap) {
+    private fun cover(macId: String): AtomicFile {
+        val id = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(macId.toByteArray())
+        return AtomicFile(File(dir, "cover-$id.jpg"))
+    }
+
+    /** Uses the existing app-private preview directory. All access is on the serial preview worker. */
+    fun saveCover(macId: String, bitmap: Bitmap): Boolean {
+        if (macId.isBlank() || macId.length > 100) return false
+        val file = cover(macId)
+        val stream = try { file.startWrite() } catch (_: Exception) { return false }
+        return try {
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 88, stream))
+            file.finishWrite(stream)
+            file.baseFile.length() > 0L
+        } catch (_: Exception) {
+            file.failWrite(stream)
+            false
+        }
+    }
+
+    fun clearCover(macId: String) = cover(macId).delete()
+
+    fun savePreview(macId: String, bitmap: Bitmap): Boolean {
+        if (cover(macId).baseFile.exists()) return false
         val key = safeKey(macId)
         val file = File(dir, "$key.jpg")
         try {
             FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)) return false
             }
             prefs.edit().putLong("ts_$key", System.currentTimeMillis()).apply()
+            return true
         } catch (_: Exception) {
+            return false
         }
     }
 
     fun loadPreview(macId: String): MacPreviewSnapshot? {
+        val custom = cover(macId)
+        if (custom.baseFile.exists()) {
+            val image = runCatching { custom.openRead().use { BitmapFactory.decodeStream(it) } }.getOrNull()
+            if (image != null) return MacPreviewSnapshot(image, custom.baseFile.lastModified(), pinned = true)
+            clearCover(macId)
+        }
         val key = safeKey(macId)
         val file = File(dir, "$key.jpg")
         if (!file.exists()) return null
         val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
         val ts = prefs.getLong("ts_$key", file.lastModified())
         return MacPreviewSnapshot(bmp, ts)
+    }
+
+    fun removePreview(macId: String) {
+        clearCover(macId)
+        val key = safeKey(macId)
+        File(dir, "$key.jpg").delete()
+        prefs.edit { remove("ts_$key") }
     }
 
     fun clearAll() {

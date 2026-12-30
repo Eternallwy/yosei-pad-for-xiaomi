@@ -60,8 +60,7 @@ internal class ClipboardTransferEngine(
         if (encodedItem.size < 4 || encodedItem[0] != YoseiWire.TAG_CLIPBOARD_ITEM) return
         if (encodedItem.size > YoseiWire.CLIPBOARD_MAX_TOTAL_BYTES) return
 
-        val framesToSend = ArrayList<ByteArray>(1)
-        val callbacksToRun = ArrayList<() -> Unit>(1)
+        val actions = ArrayList<() -> Unit>(2)
 
         synchronized(lock) {
             val useChunks = peerSupportsChunks && encodedItem.size > YoseiWire.CLIPBOARD_CHUNK_MAX_PAYLOAD
@@ -72,7 +71,7 @@ internal class ClipboardTransferEngine(
                 onComplete = onComplete
             )
             if (outgoing == null) {
-                startTransferLocked(transfer, framesToSend, callbacksToRun)
+                startTransferLocked(transfer, actions)
             } else {
                 // Keep at most the latest pending clipboard item to avoid stale backlog
                 while (pendingOutgoing.size >= MAX_PENDING_OUTGOING) {
@@ -82,8 +81,7 @@ internal class ClipboardTransferEngine(
             }
         }
 
-        for (frame in framesToSend) sendFrame(frame)
-        for (cb in callbacksToRun) cb()
+        for (action in actions) action()
     }
 
     /**
@@ -150,8 +148,7 @@ internal class ClipboardTransferEngine(
     }
 
     private fun handleIncomingAck(pkt: YoseiWire.DecodedClipboardChunkPacket.Ack) {
-        val framesToSend = ArrayList<ByteArray>(1)
-        val callbacksToRun = ArrayList<() -> Unit>(1)
+        val actions = ArrayList<() -> Unit>(2)
 
         synchronized(lock) {
             val cur = outgoing ?: return
@@ -159,65 +156,63 @@ internal class ClipboardTransferEngine(
 
             if (pkt.ackedOffset == YoseiWire.CLIPBOARD_ACK_CANCEL) {
                 outgoing = null
-                advanceQueueLocked(framesToSend, callbacksToRun)
+                advanceQueueLocked(actions)
             } else if (pkt.ackedOffset == cur.sent) {
                 if (cur.sent < cur.data.size) {
-                    sendNextChunkLocked(cur, framesToSend)
+                    sendNextChunkLocked(cur, actions)
                 } else {
                     outgoing = null
-                    cur.onComplete?.let { callbacksToRun.add(it) }
-                    advanceQueueLocked(framesToSend, callbacksToRun)
+                    // The completed paste must precede the next pending item, including direct text.
+                    // Run both in this order after releasing the transfer lock.
+                    cur.onComplete?.let { actions.add(it) }
+                    advanceQueueLocked(actions)
                 }
             }
         }
 
-        for (frame in framesToSend) sendFrame(frame)
-        for (cb in callbacksToRun) cb()
+        for (action in actions) action()
     }
 
     private fun advanceQueueLocked(
-        framesToSend: MutableList<ByteArray>,
-        callbacksToRun: MutableList<() -> Unit>
+        actions: MutableList<() -> Unit>
     ) {
         while (outgoing == null && pendingOutgoing.isNotEmpty()) {
             val next = pendingOutgoing.removeFirst()
-            startTransferLocked(next, framesToSend, callbacksToRun)
+            startTransferLocked(next, actions)
         }
     }
 
     private fun startTransferLocked(
         transfer: OutgoingTransfer,
-        framesToSend: MutableList<ByteArray>,
-        callbacksToRun: MutableList<() -> Unit>
+        actions: MutableList<() -> Unit>
     ) {
         if (!transfer.useChunks) {
-            framesToSend.add(transfer.data)
-            transfer.onComplete?.let { callbacksToRun.add(it) }
+            actions.add { sendFrame(transfer.data) }
+            transfer.onComplete?.let { actions.add(it) }
             return
         }
         outgoing = transfer
-        sendNextChunkLocked(transfer, framesToSend)
+        sendNextChunkLocked(transfer, actions)
     }
 
     private fun sendNextChunkLocked(
         transfer: OutgoingTransfer,
-        framesToSend: MutableList<ByteArray>
+        actions: MutableList<() -> Unit>
     ) {
         val offset = transfer.sent
         val remaining = transfer.data.size - offset
         if (remaining <= 0) return
         val len = remaining.coerceAtMost(YoseiWire.CLIPBOARD_CHUNK_MAX_PAYLOAD)
         transfer.sent = offset + len
-        framesToSend.add(
-            YoseiWire.encodeClipboardChunkData(
-                transferId = transfer.id,
-                offset = offset,
-                total = transfer.data.size,
-                source = transfer.data,
-                sliceOffset = offset,
-                sliceLength = len
-            )
+        val frame = YoseiWire.encodeClipboardChunkData(
+            transferId = transfer.id,
+            offset = offset,
+            total = transfer.data.size,
+            source = transfer.data,
+            sliceOffset = offset,
+            sliceLength = len
         )
+        actions.add { sendFrame(frame) }
     }
 
     companion object {

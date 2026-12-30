@@ -15,7 +15,6 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -38,8 +37,7 @@ import java.util.concurrent.atomic.AtomicLong
 class YoseiUdpTransport(
     private val scope: CoroutineScope,
     private val onVideoFrame: (YoseiWire.DecodedVideoFrame) -> Unit,
-    private val onAudioPacket: (YoseiWire.DecodedAudioPacket) -> Unit,
-    private val onKeyframeNeeded: (() -> Unit)? = null
+    private val onAudioPacket: (YoseiWire.DecodedAudioPacket) -> Unit
 ) {
     private val _udpActive = MutableStateFlow(false)
     val udpActive: StateFlow<Boolean> = _udpActive.asStateFlow()
@@ -51,6 +49,7 @@ class YoseiUdpTransport(
     private val micLock = Any()
     private val padLock = Any()
     private val transportGen = AtomicLong(0L)
+    private val videoEpoch = AtomicLong(0L)
 
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var hostAddress: InetAddress? = null
@@ -68,7 +67,16 @@ class YoseiUdpTransport(
     private var recvJob: Job? = null
     private var keepaliveJob: Job? = null
 
-    @Volatile private var activeOutboundQueue: LinkedBlockingQueue<ByteArray>? = null
+    private class Outbound(
+        val plain: ByteArray,
+        val repair: VideoFrameReassembler.RepairWindow? = null,
+        val motion: Boolean = false
+    )
+    @Volatile private var activeOutboundQueue: DatagramQueue<Outbound>? = null
+
+    internal fun retireFingerMotion() {
+        activeOutboundQueue?.retireMotion()
+    }
 
     private var lastAudioSeq: Int = 0
     private var hasAudioSeq: Boolean = false
@@ -81,22 +89,54 @@ class YoseiUdpTransport(
     private var udpAudioPacketsDelivered: Long = 0L
     @Volatile private var lastKeyframeAskNs: Long = 0L
 
-    private val reassembler = VideoFrameReassembler()
+    @Volatile private var recoveryRoad: () -> RecoveryRoad = { RecoveryRoad.LEGACY }
+    @Volatile private var askForKey: ((Boolean, (Long) -> Unit) -> Boolean)? = null
+    private val reassembler = VideoFrameReassembler(
+        road = { recoveryRoad() },
+        traceRecovery = { Log.i(TAG, "Test29 $it") }
+    )
+
+    /** Only an actual NACK send or a completed UDP gap recovery can arm a retune. */
+    val lastRepairMicros: Long? get() = reassembler.recoveryEvidence()
+
+    fun setRecoveryHz(hz: Int?) = reassembler.setRecoveryHz(hz)
+
+    fun beginVideoTransition(nowUs: Long) = reassembler.beginVideoTransition(nowUs)
+
+    fun noteSwipe(phase: String, nowUs: Long) = reassembler.noteSwipe(phase, nowUs)
+
+    fun swiping(nowUs: Long) = reassembler.swiping(nowUs)
+
+    fun clearLastRepair() = reassembler.clearLastRepair()
+
+    fun resetRecoveryEvidence() = reassembler.resetRecoveryEvidence()
 
     fun hasDeliveredVideoFrame(): Boolean = udpVideoFramesAssembled > 0L
 
     fun resetVideoReassembler() {
         reassembler.reset()
+        videoEpoch.incrementAndGet()
     }
 
-    fun updateRoundTripTime(rttMs: Int) = reassembler.updateRoundTripTime(rttMs)
+    @Volatile private var feedbackRttMs = 0
+
+    fun updateRoundTripTime(rttMs: Int) {
+        feedbackRttMs = rttMs.coerceIn(0, 60_000)
+        reassembler.updateRoundTripTime(rttMs)
+    }
 
     fun start(
         host: String,
         udpPort: Int,
         datagramSecret: ByteArray,
         sessionToken: Int,
-        downlinkProof: Boolean = false
+        downlinkProof: Boolean = false,
+        feedbackActive: () -> Boolean = { false },
+        tailnet: Boolean = false,
+        onKeyframeNeeded: ((Boolean, (Long) -> Unit) -> Boolean)? = null,
+        sendFeedback: ((JSONObject) -> Boolean)? = null,
+        onStill: ((StillPicture) -> Unit)? = null,
+        bindNetwork: ((DatagramSocket) -> Unit)? = null
     ) {
         val myGen = stopInternal()
         val secretCopy = datagramSecret.copyOf()
@@ -108,6 +148,7 @@ class YoseiUdpTransport(
 
                 val sock = DatagramSocket()
                 createdSock = sock
+                bindNetwork?.invoke(sock)
                 sock.receiveBufferSize = 2 * 1024 * 1024
                 sock.sendBufferSize = 512 * 1024
                 // Short poll timeout so VideoFrameReassembler can NACK stalled tail-chunk losses
@@ -153,11 +194,36 @@ class YoseiUdpTransport(
                     udpAudioPacketsDelivered = 0L
                     lastKeyframeAskNs = 0L
                     reassembler.reset()
-                    val localQueue = LinkedBlockingQueue<ByteArray>(OUTBOUND_QUEUE_CAPACITY)
+                    recoveryRoad = {
+                        when {
+                            transportGen.get() != myGen || !feedbackActive() -> RecoveryRoad.LEGACY
+                            tailnet -> RecoveryRoad.TAILSCALE
+                            else -> RecoveryRoad.LOCAL
+                        }
+                    }
+                    askForKey = { loss, written ->
+                        transportGen.get() == myGen && onKeyframeNeeded?.invoke(loss, written) == true
+                    }
+                    val localQueue = DatagramQueue<Outbound>(OUTBOUND_QUEUE_CAPACITY) { it.motion }
                     activeOutboundQueue = localQueue
 
                     sendJob = startSendLoop(sock, addr, udpPort, c, localQueue, myGen)
-                    recvJob = startReceiveLoop(sock, c, myGen)
+                    val feedback = sendFeedback?.let { deliver ->
+                        VideoReceiveFeedback(
+                            active = { transportGen.get() == myGen && feedbackActive() },
+                            send = { transportGen.get() == myGen && deliver(it) },
+                            trace = { Log.i(TAG, "Test29 $it") }
+                        )
+                    }
+                    val quiet = onStill?.let { deliver ->
+                        StillPictures(
+                            deliver = { if (transportGen.get() == myGen) deliver(it) },
+                            nack = { id, missing ->
+                                if (transportGen.get() == myGen && feedbackActive()) sendNack(id, missing, true)
+                            }
+                        )
+                    }
+                    recvJob = startReceiveLoop(sock, c, myGen, feedback, quiet)
                     keepaliveJob = startKeepaliveLoop(myGen)
                 }
                 Log.i(TAG, "UDP transport started (downlinkProof=$downlinkProof)")
@@ -183,7 +249,7 @@ class YoseiUdpTransport(
 
     private fun stopInternal(): Long {
         val nextGen = transportGen.incrementAndGet()
-        val queueToWake: LinkedBlockingQueue<ByteArray>?
+        val queueToWake: DatagramQueue<Outbound>?
         synchronized(stateLock) {
             startJob?.cancel()
             startJob = null
@@ -200,6 +266,9 @@ class YoseiUdpTransport(
             } catch (_: Exception) {
             }
             socket = null
+            feedbackRttMs = 0
+            recoveryRoad = { RecoveryRoad.LEGACY }
+            askForKey = null
             hostAddress = null
             cipher = null
             udpVideoFramesAssembled = 0L
@@ -207,8 +276,7 @@ class YoseiUdpTransport(
             reassembler.reset()
         }
         if (queueToWake != null) {
-            queueToWake.clear()
-            queueToWake.offer(POISON_PILL)
+            queueToWake.close(POISON_PILL)
         }
         return nextGen
     }
@@ -224,7 +292,10 @@ class YoseiUdpTransport(
             controlJson.toString()
         )
         if (payload.size > MAX_INPUT_DATAGRAM_BYTES) return false
-        return enqueueEncrypted(payload)
+        val motion = controlJson.optString("t") == "fingers"
+        val queued = enqueueEncrypted(payload, motion = motion)
+        if (queued && motion) reassembler.noteFingerMotion(System.nanoTime() / 1_000L)
+        return queued
     }
 
     /** Zero-JSONObject fast path for pre-encoded UTF-8 JSON input payloads. */
@@ -317,14 +388,15 @@ class YoseiUdpTransport(
         addr: InetAddress,
         port: Int,
         c: DatagramCipher,
-        outboundQueue: LinkedBlockingQueue<ByteArray>,
+        outboundQueue: DatagramQueue<Outbound>,
         gen: Long
     ): Job = scope.launch(Dispatchers.IO) {
         var sealBuf = ByteArray(4096)
         val outPkt = DatagramPacket(sealBuf, 0, addr, port)
         try {
             while (isActive && !sock.isClosed && transportGen.get() == gen) {
-                val plain = outboundQueue.take()
+                val outbound = outboundQueue.take()
+                val plain = outbound.plain
                 if (plain.isEmpty() || !isActive || sock.isClosed || transportGen.get() != gen) break
                 try {
                     val needed = DatagramCipher.HEADER_SIZE + plain.size + DatagramCipher.TAG_SIZE
@@ -336,6 +408,9 @@ class YoseiUdpTransport(
                     outPkt.address = addr
                     outPkt.port = port
                     sock.send(outPkt)
+                    if (outbound.repair != null && transportGen.get() == gen) {
+                        outbound.repair.noteSent(System.nanoTime() / 1_000L)
+                    }
                 } catch (e: Exception) {
                     if (sock.isClosed || transportGen.get() != gen) break
                     Log.w(TAG, "UDP send error: ${e.message}")
@@ -346,13 +421,21 @@ class YoseiUdpTransport(
         }
     }
 
-    private fun startKeepaliveLoop(gen: Long): Job = scope.launch(Dispatchers.IO) {
-        while (isActive && transportGen.get() == gen) {
+    /** Queue the usual proof immediately on return, even after the OS suspended the timer. */
+    fun refreshDownlink(gen: Long = transportGen.get()) {
+        synchronized(stateLock) {
+            if (transportGen.get() != gen || activeOutboundQueue == null) return
             if (useDownlinkProof) {
                 sendDownlinkProofAck(lastHostStampNs, lastKeyframePtsMicros)
             } else {
                 sendViewerHello()
             }
+        }
+    }
+
+    private fun startKeepaliveLoop(gen: Long): Job = scope.launch(Dispatchers.IO) {
+        while (isActive && transportGen.get() == gen) {
+            refreshDownlink(gen)
             val lastNs = lastHostHeardNs
             if (lastNs != 0L && (System.nanoTime() - lastNs) > 4_000_000_000L) {
                 _udpActive.value = false
@@ -383,7 +466,7 @@ class YoseiUdpTransport(
         enqueueEncrypted(out)
     }
 
-    private fun sendNack(frameId: Int, missing: List<Int>) {
+    private fun sendNack(frameId: Int, missing: List<Int>, separate: Boolean = false) {
         if (missing.isEmpty()) return
         val count = missing.size.coerceAtMost(MAX_NACK_CHUNKS)
         val out = ByteArray(8 + count * 2)
@@ -399,29 +482,34 @@ class YoseiUdpTransport(
             out[pos + 1] = m.toByte()
             pos += 2
         }
-        enqueueEncrypted(out)
+        enqueueEncrypted(out, if (separate) null else reassembler.repairWindow)
     }
 
     /**
      * Non-blocking enqueue onto the dedicated Dispatchers.IO sender queue.
      * Safe to invoke from the Android Main Thread (never triggers NetworkOnMainThreadException).
      */
-    private fun enqueueEncrypted(plain: ByteArray): Boolean {
+    private fun enqueueEncrypted(
+        plain: ByteArray,
+        repair: VideoFrameReassembler.RepairWindow? = null,
+        motion: Boolean = false
+    ): Boolean {
         if (plain.isEmpty()) return false
         val sock = socket ?: return false
         val q = activeOutboundQueue ?: return false
         if (sock.isClosed || hostAddress == null || cipher == null) return false
-        if (q.remainingCapacity() == 0) {
-            q.poll()
-        }
-        return q.offer(plain)
+        return q.offer(Outbound(plain, repair, motion))
     }
 
-    private fun startReceiveLoop(sock: DatagramSocket, c: DatagramCipher, gen: Long): Job = scope.launch(Dispatchers.IO) {
+    private fun startReceiveLoop(
+        sock: DatagramSocket, c: DatagramCipher, gen: Long, feedback: VideoReceiveFeedback?,
+        quiet: StillPictures?
+    ): Job = scope.launch(Dispatchers.IO) {
         val wireBuf = ByteArray(4096)
         val plainBuf = ByteArray(4096)
         val pkt = DatagramPacket(wireBuf, wireBuf.size)
         var recvCount = _datagramsReceived.value
+        var feedbackEpoch = videoEpoch.get()
         var lastTickMicros = System.nanoTime() / 1000L
         var lastReportMicros = lastTickMicros
         var pollMs = IDLE_POLL_MS
@@ -453,32 +541,51 @@ class YoseiUdpTransport(
                     _udpActive.value = true
                     Log.i(TAG, "UDP 7703 channel verified active (first sub=0x${(plainBuf[1].toInt() and 0xff).toString(16)}, len=$plainLen)")
                 }
-                handleDatagram(plainBuf, plainLen, nowMicros)
+                // Even a TCP detour shorter than one report interval starts a
+                // fresh video sample. The UDP sequence space is still the same.
+                val epoch = videoEpoch.get()
+                if (epoch != feedbackEpoch) {
+                    feedback?.clearWindows(nowMicros)
+                    quiet?.reset()
+                    feedbackEpoch = epoch
+                }
+                // The authenticated outer sequence, never the frame ID or chunk index.
+                feedback?.datagram(YoseiWire.getBigEndianLong(wireBuf, 1), nowMicros,
+                    plainBuf[1] == SUB_VIDEO_CHUNK || plainBuf[1] == SUB_VIDEO_PARITY)
+                if (quiet != null && StillPictures.owns(plainBuf, plainLen)) {
+                    quiet.accept(plainBuf, plainLen, nowMicros, feedback)
+                } else handleDatagram(plainBuf, plainLen, nowMicros, feedback)
+                feedback?.poll(nowMicros, feedbackRttMs)
                 // Audio datagrams arrive every ~10ms, preventing SocketTimeoutException; run periodic tick here too.
                 if (nowMicros - lastTickMicros >= TICK_INTERVAL_MICROS ||
                     nowMicros >= reassembler.nextReorderCheckMicros
                 ) {
                     lastTickMicros = nowMicros
                     handleReassemblerTick(nowMicros)
+                    quiet?.tick(nowMicros, feedbackRttMs)
                 }
                 if (nowMicros - lastReportMicros >= 10_000_000L) {
                     lastReportMicros = nowMicros
                     Log.i(TAG, reassembler.takeRepairReport())
+                    if (quiet != null) Log.i(TAG, "Test30 stills=${quiet.full} bands=${quiet.passes} " +
+                        "complete=${quiet.complete} parity=${quiet.restored} repairs=${quiet.repairs}")
                 }
             } catch (_: java.net.SocketTimeoutException) {
                 if (!isActive || sock.isClosed || transportGen.get() != gen) break
                 val nowMicros = System.nanoTime() / 1000L
                 lastTickMicros = nowMicros
                 handleReassemblerTick(nowMicros)
+                quiet?.tick(nowMicros, feedbackRttMs)
+                feedback?.poll(nowMicros, feedbackRttMs)
             } catch (_: Exception) {
                 if (sock.isClosed || transportGen.get() != gen) break
             }
         }
     }
 
-    private fun handleDatagram(plain: ByteArray, length: Int, nowMicros: Long) {
+    private fun handleDatagram(plain: ByteArray, length: Int, nowMicros: Long, feedback: VideoReceiveFeedback?) {
         when (plain[1]) {
-            SUB_VIDEO_CHUNK -> handleVideoChunk(plain, length, nowMicros)
+            SUB_VIDEO_CHUNK, SUB_VIDEO_PARITY -> handleVideoChunk(plain, length, nowMicros, feedback)
             SUB_AUDIO -> handleAudioDatagram(plain, length)
             SUB_HOST_HELLO -> {
                 if (length >= 10) {
@@ -499,12 +606,23 @@ class YoseiUdpTransport(
         }
     }
 
-    private fun triggerKeyframeRecovery() {
+    private fun triggerKeyframeRecovery(signalMicros: Long) {
         val nowNs = System.nanoTime()
-        if (nowNs - lastKeyframeAskNs < 250_000_000L) return
-        lastKeyframeAskNs = nowNs
-        Log.i(TAG, "UDP video frame gap/loss detected -> requesting fresh keyframe")
-        onKeyframeNeeded?.invoke()
+        val remainingNs = KEYFRAME_COOLDOWN_MICROS * 1000L - (nowNs - lastKeyframeAskNs)
+        // A suppressed request is not an in-flight keyframe. Revisit the same
+        // gap on the receive loop when the limiter opens, without a timer job.
+        val ask = askForKey
+        val loss = reassembler.lossTagFor(signalMicros) ?: return
+        val write = KeyframeWrite(signalMicros)
+        val queued = remainingNs <= 0 && ask?.invoke(loss, write::flushed) == true
+        if (queued) lastKeyframeAskNs = nowNs
+        val delayUs = when {
+            queued -> 0L
+            remainingNs > 0 -> (remainingNs + 999L) / 1000L
+            else -> 200_000L // shared decoder/transport request gate
+        }
+        reassembler.onKeyframeAttempt(signalMicros, delayUs, write)
+        Log.i(TAG, "UDP video frame gap/loss detected: keyframe queued=$queued deferredMs=${delayUs / 1000} udpLoss=$loss")
     }
 
     private fun handleReassemblerTick(nowMicros: Long) {
@@ -513,12 +631,12 @@ class YoseiUdpTransport(
             sendNack(req.frameId, req.missing)
         }
         if (tick.needKeyframe) {
-            triggerKeyframeRecovery()
+            triggerKeyframeRecovery(nowMicros)
         }
     }
 
-    private fun handleVideoChunk(plain: ByteArray, length: Int, nowMicros: Long) {
-        when (val result = reassembler.onChunk(plain, length, nowMicros)) {
+    private fun handleVideoChunk(plain: ByteArray, length: Int, nowMicros: Long, feedback: VideoReceiveFeedback?) {
+        when (val result = reassembler.onChunk(plain, length, nowMicros, feedback)) {
             is VideoFrameReassembler.Result.Complete -> {
                 for (req in result.extraNacks) {
                     sendNack(req.frameId, req.missing)
@@ -538,7 +656,7 @@ class YoseiUdpTransport(
                     sendNack(req.frameId, req.missing)
                 }
                 if (result.needKeyframe) {
-                    triggerKeyframeRecovery()
+                    triggerKeyframeRecovery(nowMicros)
                 }
             }
             VideoFrameReassembler.Result.Ignored -> Unit
@@ -598,8 +716,9 @@ class YoseiUdpTransport(
         private const val MAX_INPUT_DATAGRAM_BYTES = 4095
         private const val TICK_INTERVAL_MICROS = 15_000L
         private const val IDLE_POLL_MS = 25
+        internal const val KEYFRAME_COOLDOWN_MICROS = 250_000L
         internal const val MAX_NACK_CHUNKS = 64
-        private val POISON_PILL = ByteArray(0)
+        private val POISON_PILL = Outbound(ByteArray(0))
         const val DEFAULT_UDP_PORT = 7703
         const val MAGIC_V: Byte = 0x56 // 'V'
         const val SUB_VIDEO_CHUNK: Byte = 0x01
@@ -609,6 +728,7 @@ class YoseiUdpTransport(
         const val SUB_PAD: Byte = 0x05
         const val SUB_ACK: Byte = 0x06
         const val SUB_HOST_HELLO: Byte = 0x07
+        const val SUB_VIDEO_PARITY: Byte = 0x08
         const val SUB_INPUT: Byte = 0x09
         const val SUB_SECOND_ROAD: Byte = 0x0a
 
@@ -649,6 +769,8 @@ class YoseiUdpTransport(
     }
 }
 
+internal enum class RecoveryRoad { LEGACY, LOCAL, TAILSCALE }
+
 /**
  * Pure JVM-testable HEVC UDP chunk reassembler with:
  * - Strict HEVC reference-frame continuity: NEVER delivers a P-frame across a missing predecessor
@@ -660,7 +782,9 @@ class YoseiUdpTransport(
  * - Single-copy contiguous fast path for in-order chunk arrival
  */
 internal class VideoFrameReassembler(
-    private val maxInFlightAssemblies: Int = 24
+    private val maxInFlightAssemblies: Int = 24,
+    private val road: () -> RecoveryRoad = { RecoveryRoad.LEGACY },
+    private val traceRecovery: ((String) -> Unit)? = null
 ) {
     data class NackRequest(
         val frameId: Int,
@@ -705,19 +829,66 @@ internal class VideoFrameReassembler(
         val ptsMicros: Long,
         val sendMicros: Long,
         val firstArrivalMicros: Long
-    ) {
+    ) : VideoParity.Parts {
         var lastArrivalMicros: Long = firstArrivalMicros
         var receivedCount = 0
         var highestReceivedChunkIdx = -1
         var nackCount = 0
         var lastNackMicros = 0L
+        var firstBlockingRepairUntilMicros = Long.MIN_VALUE
+        var deferUntilMicros = 0L
+        // Freeze the upper bound of observed holes while a large key is
+        // flowing. Newly exposed holes get their own reorder grace.
+        var interiorEnd = 0
+        var interiorDue = Long.MAX_VALUE
+
+        fun trackHoles(nowUs: Long) {
+            if (receivedCount == highestReceivedChunkIdx + 1) {
+                interiorEnd = 0
+                interiorDue = Long.MAX_VALUE
+            } else if (interiorEnd == 0) {
+                interiorEnd = highestReceivedChunkIdx + 1
+                interiorDue = nowUs + PROACTIVE_NACK_GRACE_MICROS
+            }
+        }
+
+        private var lastRequested: List<Int>? = null
+        private var pendingPieces = 0
+        val keyBatchComplete: Boolean get() = isKeyframe && nackCount > 0 && pendingPieces == 0
+        var unanswered = 0
+            private set
         var inlineParamSets: List<ByteArray> = emptyList()
+        var formatChangeWindow: RepairWindow? = null
         var completedFrame: YoseiWire.DecodedVideoFrame? = null
 
         val isKeyframe: Boolean get() = (flags and 0x01) != 0
         val isCompleted: Boolean get() = completedFrame != null
         val isCalmLane: Boolean get() = frameId < 0
-        val maxNacks: Int get() = if (isKeyframe) MAX_NACKS_PER_KEYFRAME else MAX_NACKS_PER_FRAME
+        // Large pictures can need several successful batches. Keep both the failure
+        // limit and an absolute ceiling even when only one chunk trickles in per batch.
+        val exhausted: Boolean get() = if (isKeyframe) {
+            unanswered >= MAX_NACKS_PER_KEYFRAME || nackCount >= 16
+        } else {
+            unanswered >= MAX_NACKS_PER_FRAME || nackCount >= 6
+        }
+
+        fun noteRequest(nowMicros: Long, indices: List<Int>) {
+            nackCount++
+            unanswered++
+            lastNackMicros = nowMicros
+            lastRequested = indices
+            pendingPieces = if (isKeyframe) indices.size else 1
+        }
+
+        fun noteProgress(index: Int) {
+            val indices = lastRequested ?: return
+            if (indices.binarySearch(index) >= 0) {
+                unanswered = 0
+                // addChunk filters duplicates. Only a fully returned keyframe batch
+                // permits an earlier request for a different set of pieces.
+                if (--pendingPieces == 0) lastRequested = null
+            }
+        }
 
         // In-order contiguous fast path (zero per-chunk array allocations & zero assembly copy!)
         var outOfOrderMode = false
@@ -730,6 +901,65 @@ internal class VideoFrameReassembler(
         var inOrderPrefixCount = 0
         var oooChunks: Array<ByteArray?>? = null
         var oooTotalBytes = 0
+
+        // The fast path strips inline parameters and stores a contiguous prefix.
+        // Keep only its boundaries and the exact bytes stripped from chunk zero.
+        private val prefixEnds = IntArray(chunkCount)
+        private var inlineHeader: ByteArray? = null
+        private var firstFlags: Int? = null
+        private var consistent = true
+        var parity: VideoParity? = null
+        var restored = false
+
+        fun recordHeader(packet: ByteArray, index: Int, start: Int, size: Int, sent: Long) {
+            val bits = packet[10].toInt() and 0xff
+            if (sent != sendMicros || (bits and 2.inv()) != (flags and 2.inv()) ||
+                (bits and 2 != 0 && (index != 0 || start == 27)) ||
+                size + start - 27 !in 1..VideoParity.MAX_BODY) {
+                consistent = false
+                parity = null
+            }
+            if (index == 0 && consistent) {
+                firstFlags = bits
+                if (start > 27) inlineHeader = packet.copyOfRange(27, start)
+            }
+        }
+
+        fun matches(p: VideoParity): Boolean =
+            consistent && p.id == frameId && p.count == chunkCount && p.pts == ptsMicros &&
+                p.sent == sendMicros && (p.firstFlags and 2.inv()) == (flags and 2.inv()) &&
+                (firstFlags == null || p.firstFlags == firstFlags)
+
+        override fun present(index: Int): Boolean =
+            index < inOrderExpected || oooChunks?.get(index) != null
+
+        override fun xorInto(index: Int, dest: ByteArray, offset: Int): Int {
+            val src: ByteArray
+            val from: Int
+            val end: Int
+            if (index < inOrderExpected) {
+                src = inOrderBuf ?: inOrderPrefix ?: return -1
+                from = if (index == 0) 0 else prefixEnds[index - 1]
+                end = prefixEnds[index]
+            } else {
+                src = oooChunks?.get(index) ?: return -1
+                from = 0
+                end = src.size
+            }
+            val extra = if (index == 0) inlineHeader else null
+            val len = end - from + (extra?.size ?: 0)
+            if (offset + len > dest.size) return -1
+            var pos = offset
+            if (extra != null) for (b in extra) {
+                dest[pos] = (dest[pos].toInt() xor b.toInt()).toByte()
+                pos++
+            }
+            for (i in from until end) {
+                dest[pos] = (dest[pos].toInt() xor src[i].toInt()).toByte()
+                pos++
+            }
+            return len
+        }
 
         fun addChunk(chunkIdx: Int, src: ByteArray, srcOffset: Int, srcLen: Int, nowMicros: Long): Boolean {
             if (completedFrame != null) return false
@@ -748,6 +978,7 @@ internal class VideoFrameReassembler(
                     }
                     System.arraycopy(src, srcOffset, buf, inOrderWritePos, srcLen)
                     inOrderWritePos += srcLen
+                    prefixEnds[chunkIdx] = inOrderWritePos
                     inOrderExpected++
                     receivedCount++
                     if (chunkIdx > highestReceivedChunkIdx) highestReceivedChunkIdx = chunkIdx
@@ -811,6 +1042,8 @@ internal class VideoFrameReassembler(
                 paramSets = inlineParamSets
             )
             completedFrame = f
+            parity = null
+            inlineHeader = null
             inOrderBuf = null
             inOrderPrefix = null
             oooChunks = null
@@ -826,7 +1059,8 @@ internal class VideoFrameReassembler(
          */
         fun collectMissingIndices(
             includeTail: Boolean = true,
-            maxTailCount: Int = Int.MAX_VALUE
+            maxTailCount: Int = Int.MAX_VALUE,
+            observedEnd: Int = chunkCount
         ): List<Int> {
             val tailEnd = if (includeTail) {
                 if (maxTailCount == Int.MAX_VALUE) {
@@ -836,7 +1070,7 @@ internal class VideoFrameReassembler(
                     (base.toLong() + maxTailCount.toLong()).coerceAtMost(chunkCount.toLong()).toInt()
                 }
             } else {
-                (highestReceivedChunkIdx + 1).coerceAtMost(chunkCount)
+                minOf(highestReceivedChunkIdx + 1, chunkCount, observedEnd)
             }
             if (!outOfOrderMode) {
                 if (inOrderExpected >= tailEnd) return emptyList()
@@ -870,47 +1104,379 @@ internal class VideoFrameReassembler(
     private var awaitingKeyframe = false
     private var gapStartMicros = 0L
     private var lastKeyframeSignalMicros = 0L
+    private var gapRoad = RecoveryRoad.LEGACY
+    @Volatile private var fingerMotionUs = Long.MIN_VALUE
+    private var flowingRepairs = 0
+    private var fastGaps = 0
+    private var headProbeId = -1
+    private var headProbes = 0
+    private var headReturns = 0
+    private var earlyKeyTails = 0
+
+    fun noteFingerMotion(nowUs: Long) {
+        fingerMotionUs = nowUs
+    }
+
+    // Only the first accepted request for a confirmed main-lane UDP gap.
+    // A retry stays generic if the Mac no longer considers that lane live.
+    @Synchronized
+    fun lossTagFor(signalUs: Long): Boolean? {
+        if (!awaitingKeyframe || signalQueued || signalUs != lastKeyframeSignalMicros) return null
+        return gapRoad != RecoveryRoad.LEGACY && gapRoad == road() && recoveryRequests == 0
+    }
+
+    private var keyframeRetryMicros = KEYFRAME_RETRY_MICROS
+    @Volatile private var swipeUntilUs = Long.MIN_VALUE
+    private var transitionStartUs = Long.MIN_VALUE
+    private var lastHeldSignalUs = Long.MIN_VALUE
+    private var transitionHolds = 0
+    private var transitionBatches = 0
+    private var transitionKeys = 0
+    private var gapProfileHz: Int? = null
+    private var signalQueued = false
+    private var recoveryRequests = 0
+    private var firstPieceWait: FirstPieceWait? = null
+    private var measuredRttMs = 0
+    private var advancedRetries = 0
+    private var lateReferences = 0
+    private var lateUntilUs = 0L
+    private var lateLastId = -1
+    private var recoveryStartMicros: Long? = null
+    private var longestRecoveryMicros = 0L
+    private var longestRecoveryFirstPieceMicros = 0L
+    private var longestRecoveryRequests = 0
+    private var earlyKeyBatches = 0
     @Volatile var nextReorderCheckMicros = Long.MAX_VALUE
         private set
+    // Queued NACKs keep the old window across resets so a late send cannot arm a new session.
+    class RepairWindow(val hz: Int) {
+        // Only remember an SPS that came with a complete main-lane IDR.
+        var deliveredSps: ByteArray? = null
+        @Volatile var lastRepairMicros: Long? = null
+            private set
+        var lastGapMicros: Long? = null
+
+        fun noteSent(nowMicros: Long) {
+            lastRepairMicros = nowMicros
+        }
+    }
+
+    @Volatile var repairWindow: RepairWindow? = null
+        private set
+
+    @Synchronized
+    fun setRecoveryHz(hz: Int?) {
+        require(hz == null || hz == 60 || hz == 120)
+        if (hz == repairWindow?.hz) return
+        clearParity()
+        invalidateFirstPieceWait()
+        repairWindow = hz?.let { RepairWindow(it) }
+        endVideoTransition()
+        gapProfileHz = null
+        swipeUntilUs = Long.MIN_VALUE
+        nextReorderCheckMicros = Long.MAX_VALUE
+        for (asm in slotAssemblies) {
+            if (asm != null && !asm.isCompleted) scheduleReorderCheck(asm)
+        }
+    }
+
+    @Synchronized
+    fun clearLastRepair() {
+        repairWindow?.let { repairWindow = RepairWindow(it.hz) }
+    }
+
+    @Synchronized
+    fun resetRecoveryEvidence() {
+        clearParity()
+        invalidateFirstPieceWait()
+        clearLastRepair()
+        endVideoTransition()
+        gapProfileHz = null
+        swipeUntilUs = Long.MIN_VALUE
+    }
+
+    @Synchronized
+    fun recoveryEvidence(): Long? {
+        val w = repairWindow ?: return null
+        if (awaitingKeyframe) return null
+        val nack = w.lastRepairMicros ?: return w.lastGapMicros
+        return maxOf(nack, w.lastGapMicros ?: nack)
+    }
+
+    // The receiver checks the deadline against its existing monotonic clock.
+    // No reporting job and no gesture-dependent messages on the control stream.
+    @Synchronized
+    fun noteSwipe(phase: String, nowUs: Long) {
+        if (repairWindow == null) return
+        when (phase) {
+            "begin", "change" -> swipeUntilUs = nowUs + 2_000_000L
+            "end" -> if (swiping(nowUs)) swipeUntilUs = nowUs + 2_000_000L
+            "cancel" -> if (swiping(nowUs)) swipeUntilUs = nowUs + 500_000L
+        }
+    }
+
+    fun swiping(nowUs: Long) = nowUs < swipeUntilUs
+
+    @Synchronized
+    fun beginVideoTransition(nowUs: Long) {
+        if (repairWindow == null || inTransition(nowUs)) return
+        invalidateFirstPieceWait()
+        transitionStartUs = nowUs
+        lastHeldSignalUs = Long.MIN_VALUE
+    }
+
+    @Synchronized
+    fun endVideoTransition() {
+        transitionStartUs = Long.MIN_VALUE
+        lastHeldSignalUs = Long.MIN_VALUE
+    }
+
+    private fun inTransition(nowUs: Long) = transitionStartUs != Long.MIN_VALUE &&
+        nowUs - transitionStartUs in 0L until TRANSITION_MICROS
+
+    private fun List<ByteArray>.hevcSps(): ByteArray? = firstOrNull {
+        it.size in 3..4096 && (it[0].toInt() and 0x7e) == 0x42
+    }
+
+    private fun largeTransitionKey(asm: FrameAssembly, nowUs: Long): Boolean {
+        if (!asm.isKeyframe || asm.isCalmLane || asm.chunkCount <= LARGE_FRAME_CHUNK_THRESHOLD ||
+            swiping(nowUs)
+        ) return false
+        if (asm.firstArrivalMicros >= transitionStartUs && inTransition(nowUs)) return true
+        // The decoder reports a spontaneous resize only after the first IDR is
+        // complete. An inline SPS change protects that picture alone, even if
+        // chunk zero arrived out of order. Never feed partial sets to the codec.
+        return asm.formatChangeWindow != null && asm.formatChangeWindow === repairWindow &&
+            nowUs - asm.firstArrivalMicros in 0L until TRANSITION_KEY_LIFETIME_MICROS
+    }
+
+    private fun progressingTransitionKey(asm: FrameAssembly, nowUs: Long) =
+        largeTransitionKey(asm, nowUs) && !asm.exhausted && asm.receivedCount >= 2 &&
+            nowUs - asm.lastArrivalMicros < MAX_KEYFRAME_STALL_MICROS &&
+            nowUs - asm.firstArrivalMicros < TRANSITION_KEY_LIFETIME_MICROS
+
+    // Only a queued request in this transition may get extra time. The initial
+    // request, a deferred attempt and a stalled picture retain their usual deadlines.
+    private fun retryKeyframeDue(nowUs: Long): Boolean {
+        val elapsed = nowUs - lastKeyframeSignalMicros
+        if (elapsed < retryDelay(nowUs) || hasActiveInFlightKeyframe(nowUs)) return false
+        if (!signalQueued || swiping(nowUs)) return true
+        val key = findNewestInFlightKeyframeId()?.let { findSlotAssembly(it) }
+        val hold = if (key == null) {
+            if (!inTransition(nowUs) || lastKeyframeSignalMicros < transitionStartUs) return true
+            // Repeated IDRs are large. Back off only when no piece of one
+            // has appeared, and keep a finite retry if the request was lost.
+            elapsed < when (recoveryRequests) {
+                1 -> 550_000L
+                2 -> 850_000L
+                else -> 1_100_000L
+            }
+        } else progressingTransitionKey(key, nowUs)
+        if (hold && lastHeldSignalUs != lastKeyframeSignalMicros) {
+            lastHeldSignalUs = lastKeyframeSignalMicros
+            transitionHolds++
+        }
+        return !hold
+    }
+
+    private fun retryDelay(nowUs: Long): Long {
+        if (!signalQueued) return keyframeRetryMicros
+        if (gapRoad == RecoveryRoad.TAILSCALE && road() == gapRoad) {
+            val wait = firstPieceWait
+            // Mac 3500 coalesces early requests. Only advance the first
+            // ordinary retry on evidence of fresh motion and no IDR pieces.
+            if (recoveryRequests == 1 && wait != null && wait.canAdvance(nowUs) &&
+                gapProfileHz != null && gapProfileHz == repairWindow?.hz &&
+                !inTransition(nowUs) && findNewestInFlightKeyframeId() == null
+            ) return 0L
+            return wait?.nextDelayUs(lastKeyframeSignalMicros) ?: FirstPieceWait.INTERVAL_US
+        }
+        if (recoveryRequests > 2) return KEYFRAME_RETRY_MICROS
+        // Leave time for several round trips plus encoder work. On long paths
+        // retain the ordinary 350 / 700 ms spacing, even during a swipe.
+        val first = if (swiping(nowUs)) {
+            (4 * retryMicros).coerceIn(YoseiUdpTransport.KEYFRAME_COOLDOWN_MICROS, FIRST_KEYFRAME_RETRY_MICROS)
+        } else FIRST_KEYFRAME_RETRY_MICROS
+        return if (recoveryRequests == 1) first else minOf(first * 2, KEYFRAME_RETRY_MICROS)
+    }
+
+    private fun noteKeyframeRequest(nowMicros: Long) {
+        clearLastRepair()
+        if (recoveryStartMicros == null) {
+            recoveryStartMicros = nowMicros
+            gapRoad = if (hasDeliveredFrame) road() else RecoveryRoad.LEGACY
+            gapProfileHz = if (hasDeliveredFrame) repairWindow?.hz else null
+        }
+        lastKeyframeSignalMicros = nowMicros
+        signalQueued = false
+        keyframeRetryMicros = KEYFRAME_RETRY_MICROS
+    }
+
+    /** Only queued requests count towards backoff. Active keyframes still suppress all re-asks. */
+    @JvmOverloads
+    @Synchronized
+    fun onKeyframeAttempt(signalMicros: Long, deferredMicros: Long, write: KeyframeWrite? = null) {
+        if (!awaitingKeyframe || lastKeyframeSignalMicros != signalMicros || signalQueued) return
+        if (deferredMicros > 0L) {
+            val wait = firstPieceWait
+            if (recoveryRequests == 1 && gapRoad == road() && wait?.canAdvance(signalMicros) == true) {
+                // The optional attempt lost the shared gate or a full FIFO.
+                // Keep the original queued request and its original deadline.
+                wait.invalidate()
+                signalQueued = true
+                lastKeyframeSignalMicros = wait.firstSignalUs
+                return
+            }
+            keyframeRetryMicros = deferredMicros.coerceIn(TICK_INTERVAL, KEYFRAME_RETRY_MICROS)
+        } else {
+            signalQueued = true
+            if (gapRoad == RecoveryRoad.TAILSCALE && gapRoad == road()) {
+                val wait = firstPieceWait
+                if (recoveryRequests == 0 && write != null && write.signalUs == signalMicros) {
+                    firstPieceWait = FirstPieceWait(recoveryStartMicros ?: signalMicros,
+                        newestSendMicros, write, measuredRttMs).also {
+                        if (inTransition(signalMicros) || findNewestInFlightKeyframeId() != null) it.invalidate()
+                    }
+                } else if (recoveryRequests == 1 && wait != null && wait.canAdvance(signalMicros)) {
+                    wait.markAdvanced()
+                    advancedRetries++
+                }
+            }
+            recoveryRequests++
+        }
+    }
+
+    private fun finishRecovery(
+        nowMicros: Long, frame: YoseiWire.DecodedVideoFrame? = null, assembly: FrameAssembly? = null,
+        completedId: Int = assembly?.frameId ?: -1
+    ) {
+        // A stream reset can abandon a gap without delivering a complete IDR.
+        if (frame != null) recoveryStartMicros?.let { start ->
+            // Only a complete main-lane IDR after a queued gap request. A
+            // profile change, transport reset or encoder reset cancels this.
+            val window = repairWindow
+            if (window != null && gapProfileHz == window.hz && recoveryRequests > 0) {
+                window.lastGapMicros = nowMicros
+            }
+            val first = ((assembly?.firstArrivalMicros ?: nowMicros) - start).coerceAtLeast(0L)
+            if (gapRoad != RecoveryRoad.LEGACY) {
+                frame.udpRecoveredUs = nowMicros
+                val wait = firstPieceWait
+                if (wait != null) traceRecovery?.invoke("UDP first piece sample=$nowMicros " +
+                    wait.summary(completedId, frame.sendMicros))
+                traceRecovery?.invoke("UDP recovered road=$gapRoad queued=$recoveryRequests " +
+                    "firstMs=${first / 1000L} assembleMs=${(nowMicros - start - first) / 1000L} " +
+                    "totalMs=${(nowMicros - start) / 1000L} sample=$nowMicros " +
+                    "keyChunks=${assembly?.chunkCount ?: 1} keyNacks=${assembly?.nackCount ?: 0}")
+            }
+            if (nowMicros - start > longestRecoveryMicros) {
+                longestRecoveryMicros = nowMicros - start
+                longestRecoveryFirstPieceMicros = first
+                longestRecoveryRequests = recoveryRequests
+            }
+        }
+        gapProfileHz = null
+        recoveryStartMicros = null
+        signalQueued = false
+        recoveryRequests = 0
+        firstPieceWait = null
+        lateUntilUs = 0L
+        lateLastId = -1
+        awaitingKeyframe = false
+        gapRoad = RecoveryRoad.LEGACY
+        lastKeyframeSignalMicros = 0L
+        keyframeRetryMicros = KEYFRAME_RETRY_MICROS
+    }
+
     private var retryMicros = MIN_NACK_RETRY_MICROS
+    // Allow parity to overtake data for one picture without allocating a
+    // reassembly slot, advancing the sequence or starting a repair timer.
+    private var earlyParity: VideoParity? = null
+    private var parityReceived = 0
+    private var parityRestored = 0
+
+    private fun clearParity() {
+        earlyParity = null
+        for (asm in slotAssemblies) asm?.parity = null
+    }
+
     private var reorderedFrames = 0
     private var repairRequests = 0
     private var requestedChunks = 0
     private var retries = 0
+    private var deferred = 0
+    private var limited = 0
+    private val repairBudget = VideoRepairBudget()
 
-    // Control RTT is a hint for retries only. Never delay the first request on a slow link.
+    // At 120 fps, a 90 ms round trip can put eleven dependent frames ahead of the repair.
+    private fun reorderFrames(): Int =
+        (2 + (retryMicros + 8_332L) / 8_333L).toInt().coerceIn(8, 16)
+            .coerceAtMost(maxInFlightAssemblies - 1)
+
+    // Control RTT is a hint. Never delay the first request on a slow link.
     @Synchronized
     fun updateRoundTripTime(rttMs: Int) {
-        retryMicros = ((rttMs.toLong() + 10L) * 1000L)
+        measuredRttMs = rttMs
+        retryMicros = (rttMs.toLong() * 1000L + RETRY_MARGIN_US)
             .coerceIn(MIN_NACK_RETRY_MICROS, MAX_NACK_RETRY_MICROS)
     }
 
     @Synchronized
     fun takeRepairReport(): String {
         val report = "UDP repair: reorderedWithoutNack=$reorderedFrames requests=$repairRequests " +
-            "chunks=$requestedChunks retries=$retries retryMs=${retryMicros / 1000L}"
+            "chunks=$requestedChunks retries=$retries retryMs=${retryMicros / 1000L} " +
+            "limited=$limited deferred=$deferred " +
+            "maxKeyframeWaitMs=${longestRecoveryMicros / 1000L} " +
+            "firstPieceMs=${longestRecoveryFirstPieceMicros / 1000L} " +
+            "keyframeQueued=$longestRecoveryRequests earlyKeyBatches=$earlyKeyBatches " +
+            "transitionHolds=$transitionHolds transitionBatches=$transitionBatches transitionKeys=$transitionKeys " +
+            "flowingRepairs=$flowingRepairs fastGaps=$fastGaps " +
+            "headProbes=$headProbes headReturns=$headReturns earlyKeyTails=$earlyKeyTails " +
+            "advancedRetries=$advancedRetries lateReferences=$lateReferences " +
+            "parityReceived=$parityReceived parityRestored=$parityRestored"
         clearCounters()
         return report
     }
 
     private fun clearCounters() {
+        transitionHolds = 0
+        flowingRepairs = 0
+        fastGaps = 0
+        headProbes = 0
+        advancedRetries = 0
+        lateReferences = 0
+        headReturns = 0
+        earlyKeyTails = 0
+        transitionBatches = 0
+        transitionKeys = 0
+        longestRecoveryMicros = 0L
+        longestRecoveryFirstPieceMicros = 0L
+        longestRecoveryRequests = 0
+        earlyKeyBatches = 0
         reorderedFrames = 0
+        parityReceived = 0
+        parityRestored = 0
         repairRequests = 0
         requestedChunks = 0
         retries = 0
+        deferred = 0
+        limited = 0
     }
 
     @Synchronized
     fun reset() {
         clearSlots()
+        repairBudget.reset()
+        fingerMotionUs = Long.MIN_VALUE
         retryMicros = MIN_NACK_RETRY_MICROS
+        measuredRttMs = 0
         clearCounters()
         hasDeliveredFrame = false
         highestDeliveredFrameId = 0
         newestSendMicros = 0L
-        awaitingKeyframe = false
+        recoveryStartMicros = null
+        finishRecovery(0L)
         gapStartMicros = 0L
-        lastKeyframeSignalMicros = 0L
     }
 
     @Synchronized
@@ -922,8 +1488,45 @@ internal class VideoFrameReassembler(
     fun onChunk(plain: ByteArray, nowMicros: Long): Result = onChunk(plain, plain.size, nowMicros)
 
     @Synchronized
-    fun onChunk(plain: ByteArray, length: Int, nowMicros: Long): Result {
-        if (length < 27) return Result.Ignored
+    fun onChunk(
+        plain: ByteArray, length: Int, nowMicros: Long, feedback: VideoReceiveFeedback? = null
+    ): Result {
+        if (length !in 27..plain.size || plain[0] != YoseiUdpTransport.MAGIC_V) return Result.Ignored
+        return when (plain[1]) {
+            YoseiUdpTransport.SUB_VIDEO_CHUNK -> dataChunk(plain, length, nowMicros, feedback, false)
+            YoseiUdpTransport.SUB_VIDEO_PARITY -> parityChunk(plain, length, nowMicros, feedback)
+            else -> Result.Ignored
+        }
+    }
+
+    private fun parityChunk(
+        plain: ByteArray, length: Int, nowMicros: Long, feedback: VideoReceiveFeedback?
+    ): Result {
+        if (!hasDeliveredFrame || road() == RecoveryRoad.LEGACY || !VideoParity.validLength(length)) {
+            return Result.Ignored
+        }
+        parityReceived++
+        val id = YoseiWire.getBigEndianInt(plain, 2)
+        if (id < 0 || id <= highestDeliveredFrameId || isStale(YoseiWire.getBigEndianLong(plain, 21))) {
+            return Result.Ignored
+        }
+        val asm = findSlotAssembly(id)
+        if (asm?.isCompleted == true) return Result.Ignored
+        val saved = if (asm != null) asm.parity else earlyParity?.takeIf { it.id == id }
+        val parity = saved ?: VideoParity.parse(plain, length) ?: return Result.Ignored
+        if (asm != null) {
+            if (!asm.matches(parity)) return Result.Ignored
+            asm.parity = parity
+        } else if (parity.count > 1) {
+            earlyParity = parity
+        }
+        val data = parity.receive(plain, length, asm) ?: return Result.Ignored
+        return dataChunk(data, data.size, nowMicros, feedback, true)
+    }
+
+    private fun dataChunk(
+        plain: ByteArray, length: Int, nowMicros: Long, feedback: VideoReceiveFeedback?, restored: Boolean
+    ): Result {
         val frameId = YoseiWire.getBigEndianInt(plain, 2)
         val chunkIdx = ((plain[6].toInt() and 0xff) shl 8) or (plain[7].toInt() and 0xff)
         val chunkCount = ((plain[8].toInt() and 0xff) shl 8) or (plain[9].toInt() and 0xff)
@@ -950,7 +1553,7 @@ internal class VideoFrameReassembler(
                     clearSlots()
                     hasDeliveredFrame = false
                     highestDeliveredFrameId = 0
-                    awaitingKeyframe = false
+                    finishRecovery(nowMicros)
                     gapStartMicros = 0L
                 } else {
                     return Result.Ignored
@@ -992,19 +1595,32 @@ internal class VideoFrameReassembler(
             }
         }
 
+        if (restored && (payloadLen == 0 || (flags and 2 != 0 && extractedParamSets.isEmpty()))) {
+            return Result.Ignored
+        }
+
+        if (!isCalmLane && awaitingKeyframe) {
+            if (gapRoad != road()) invalidateFirstPieceWait()
+            if (isKey) firstPieceWait?.keyPiece(frameId, chunkIdx, nowMicros)
+        }
+        val late = !isCalmLane && awaitingKeyframe && lateUntilUs != 0L &&
+            acceptLatePiece(frameId, flags, sendMicros, nowMicros)
+
         // While awaiting a recovery keyframe, drop stale non-keyframes immediately so MediaCodec
         // never receives inter-frames referencing a lost predecessor. If a recovery keyframe K is
-        // already in-flight (e.g. awaiting NACK repair of a chunk), buffer K+1..K+4 so they drain
+        // already in-flight, buffer a bounded window of followers so they drain
         // smoothly right after K completes, and NEVER spam fresh keyframe requests while K is still
         // actively arriving/repairing (which would create a 300KB keyframe congestion storm!).
-        if (!isCalmLane && awaitingKeyframe && !isKey) {
+        if (!isCalmLane && awaitingKeyframe && !isKey && !late) {
             val inFlightKeyId = findNewestInFlightKeyframeId()
             val followsInFlightKey = inFlightKeyId != null &&
-                (frameId - inFlightKeyId) in 1..MAX_RECOVERY_FOLLOW_FRAMES
+                (frameId - inFlightKeyId) in 1..reorderFrames()
             if (!followsInFlightKey) {
-                val activeKey = hasActiveInFlightKeyframe(nowMicros)
-                val reAsk = !activeKey && (nowMicros - lastKeyframeSignalMicros >= KEYFRAME_RETRY_MICROS)
-                if (reAsk) lastKeyframeSignalMicros = nowMicros
+                if (chunkIdx == 0 && (flags and 0x04) == 0) {
+                    firstPieceWait?.motion(frameId, sendMicros, nowMicros)
+                }
+                val reAsk = retryKeyframeDue(nowMicros)
+                if (reAsk) noteKeyframeRequest(nowMicros)
                 return Result.Incomplete(
                     frameId = frameId,
                     inlineParamSets = extractedParamSets,
@@ -1015,11 +1631,13 @@ internal class VideoFrameReassembler(
 
         // Fast path: single-chunk frame that can be delivered immediately (no gap blocking it)
         // Preserve the initial reference if its successor arrives before the last repair.
-        val canDeliverNow = isCalmLane || isKey || (!awaitingKeyframe && when {
+        val canDeliverNow = isCalmLane || isKey || late || (!awaitingKeyframe && when {
             hasDeliveredFrame -> frameId == highestDeliveredFrameId + 1
             else -> activeCount == 0 || findNewestInFlightKeyframeId() == null
         })
         if (chunkCount == 1 && canDeliverNow) {
+            if (restored) parityRestored++
+            feedback?.frame(frameId, nowMicros, nowMicros, sendMicros, payloadLen)
             val hvcc = ByteArray(payloadLen)
             System.arraycopy(plain, payloadStart, hvcc, 0, payloadLen)
             val frame = YoseiWire.DecodedVideoFrame(
@@ -1041,12 +1659,11 @@ internal class VideoFrameReassembler(
                 )
             }
             if (isKey) {
+                repairWindow?.deliveredSps = extractedParamSets.hevcSps()
                 pruneStrictlyOlderThan(frameId)
-                awaitingKeyframe = false
-                gapStartMicros = 0L
+                finishRecovery(nowMicros, frame, completedId = frameId)
             }
-            hasDeliveredFrame = true
-            highestDeliveredFrameId = frameId
+            deliveredMain(frameId, nowMicros)
             val drained = drainConsecutiveReadyFrames()
             refreshGapClock(nowMicros)
             return Result.Complete(
@@ -1065,15 +1682,55 @@ internal class VideoFrameReassembler(
         if (!assembly.addChunk(chunkIdx, plain, payloadStart, payloadLen, nowMicros)) {
             return Result.Ignored
         }
+        assembly.recordHeader(plain, chunkIdx, payloadStart, payloadLen, sendMicros)
+        if (restored) {
+            parityRestored++
+            assembly.restored = true
+        }
+        assembly.noteProgress(chunkIdx)
+        if (isKey && !isCalmLane && awaitingKeyframe && gapRoad != RecoveryRoad.LEGACY) {
+            assembly.trackHoles(nowMicros)
+        }
         if (extractedParamSets.isNotEmpty()) {
             assembly.inlineParamSets = extractedParamSets
+            val window = repairWindow
+            val previous = window?.deliveredSps
+            if (isKey && !isCalmLane && previous != null && chunkCount > LARGE_FRAME_CHUNK_THRESHOLD) {
+                val sps = extractedParamSets.hevcSps()
+                if (sps != null && !previous.contentEquals(sps)) assembly.formatChangeWindow = window
+            }
         }
 
-        // A new independent picture supersedes earlier missing references on completion.
-        val extraNacks = if (isCalmLane || isKey) emptyList() else collectProactiveNacks(frameId, nowMicros)
+        if (!restored && assembly.receivedCount < assembly.chunkCount) {
+            val early = earlyParity
+            if (early != null && early.id == frameId) {
+                earlyParity = null
+                if (assembly.matches(early)) assembly.parity = early
+            }
+            val parity = assembly.parity
+            if (parity != null) {
+                if (!assembly.matches(parity) || road() == RecoveryRoad.LEGACY) {
+                    assembly.parity = null
+                } else {
+                    // One data packet can unlock only its own stripe. Re-enter
+                    // once before generating any NACK, never count a new datagram.
+                    val data = parity.afterData(chunkIdx, assembly)
+                    if (data != null) {
+                        val result = dataChunk(data, data.size, nowMicros, feedback, true)
+                        // A malformed rebuilt first part must not swallow the
+                        // valid arrival or skip the original repair schedule.
+                        if (result !== Result.Ignored) return result
+                    }
+                }
+            }
+        }
 
         if (assembly.receivedCount == assembly.chunkCount) {
-            if (assembly.outOfOrderMode && assembly.nackCount == 0) reorderedFrames++
+            // A complete frame may remain behind a missing predecessor. Reporting
+            // here avoids charging that wait to the network or counting it twice.
+            feedback?.frame(frameId, assembly.firstArrivalMicros, nowMicros, assembly.sendMicros,
+                assembly.inOrderWritePos + assembly.oooTotalBytes)
+            if (assembly.outOfOrderMode && assembly.nackCount == 0 && !assembly.restored) reorderedFrames++
             val frameParamSets = assembly.inlineParamSets
             if (isCalmLane) {
                 val frame = assembly.finalizeFrame()
@@ -1092,12 +1749,18 @@ internal class VideoFrameReassembler(
                 removeSlot(slotIdx)
                 newestSendMicros = maxOf(newestSendMicros, frame.sendMicros)
                 if (isKey) {
+                    repairWindow?.deliveredSps = frameParamSets.hevcSps()
                     pruneStrictlyOlderThan(frameId)
-                    awaitingKeyframe = false
-                    gapStartMicros = 0L
+                    if (largeTransitionKey(assembly, nowMicros)) transitionKeys++
+                    finishRecovery(nowMicros, frame, assembly)
+                } else if (late) {
+                    lateReferences++
+                    val elapsed = nowMicros - (recoveryStartMicros ?: nowMicros)
+                    traceRecovery?.invoke("UDP late reference waitMs=${elapsed / 1_000} " +
+                        "followers=${lateLastId - frameId} queued=$recoveryRequests")
+                    finishRecovery(nowMicros)
                 }
-                hasDeliveredFrame = true
-                highestDeliveredFrameId = frameId
+                deliveredMain(frameId, nowMicros)
                 val drained = drainConsecutiveReadyFrames()
                 refreshGapClock(nowMicros)
                 return Result.Complete(
@@ -1106,8 +1769,7 @@ internal class VideoFrameReassembler(
                     firstArrivalMicros = assembly.firstArrivalMicros,
                     inlineParamSets = frameParamSets,
                     frame = frame,
-                    additionalFrames = drained,
-                    extraNacks = extraNacks
+                    additionalFrames = drained
                 )
             }
 
@@ -1123,7 +1785,7 @@ internal class VideoFrameReassembler(
             return Result.Incomplete(
                 frameId = frameId,
                 inlineParamSets = extractedParamSets,
-                extraNacks = extraNacks
+                extraNacks = collectRepairs(nowMicros, frameId)
             )
         }
 
@@ -1139,42 +1801,160 @@ internal class VideoFrameReassembler(
         return Result.Incomplete(
             frameId = frameId,
             inlineParamSets = extractedParamSets,
-            extraNacks = extraNacks
+            extraNacks = if (isCalmLane || isKey) emptyList() else collectRepairs(nowMicros, frameId)
         )
     }
 
-    private fun scheduleReorderCheck(asm: FrameAssembly) {
-        if (asm.nackCount == 0 && asm.remainingTailChunks() == 0) {
-            nextReorderCheckMicros = minOf(nextReorderCheckMicros, asm.lastArrivalMicros + REORDER_GRACE_MICROS)
+    private fun deliveredMain(frameId: Int, nowMicros: Long) {
+        if ((earlyParity?.id ?: Int.MAX_VALUE) <= frameId) earlyParity = null
+        if (headProbeId == frameId) {
+            // Includes packets that might have arrived by reordering. The
+            // wire does not tell us which copy won.
+            headReturns++
+            traceRecovery?.invoke("UDP head returned gapMs=${(nowMicros - gapStartMicros) / 1000L}")
         }
+        headProbeId = -1
+        hasDeliveredFrame = true
+        highestDeliveredFrameId = frameId
     }
 
-    // Both the periodic timer and subsequent frames must honor the same reorder and retry windows.
-    private fun requestRepair(asm: FrameAssembly, nowMicros: Long, newerFrame: Boolean): NackRequest? {
-        if (asm.nackCount >= asm.maxNacks) return null
-        if (asm.nackCount > 0 && nowMicros - asm.lastNackMicros < retryMicros) return null
-        val stall = nowMicros - asm.lastArrivalMicros
-        val tail = asm.remainingTailChunks()
-        val grace = when {
+    // 3500 +69c29c / +69c5f4 increments the main ID by one. +699f78 looks
+    // up that ID in the sender's cache, +69a650 checks each requested index.
+    // A complete next picture proves a gap. Only index zero is known to
+    // exist before we see the missing header. Do this once per gap, within
+    // the existing NACK budget and without starting a fresh gap timer.
+    private fun probeMissingHead(nowUs: Long): NackRequest? {
+        if (!hasDeliveredFrame || awaitingKeyframe || gapStartMicros == 0L || headProbeId >= 0 ||
+            highestDeliveredFrameId !in 0..(Int.MAX_VALUE - 2) || newestSendMicros <= 0 ||
+            inTransition(nowUs)
+        ) return null
+        val path = road()
+        if (path == RecoveryRoad.LEGACY) return null
+        val id = highestDeliveredFrameId + 1
+        val next = findSlotAssembly(id + 1) ?: return null
+        if (!next.isCompleted || next.sendMicros <= newestSendMicros) return null
+        // A 16 ms wait plus an 80 ms round trip misses the 90 ms IDR deadline.
+        // On long tailnet paths use the existing 8 ms reorder grace only for
+        // this single index. No change to partial frames or the IDR timeout.
+        val longPath = path == RecoveryRoad.TAILSCALE &&
+            retryMicros - RETRY_MARGIN_US + SUCCESSOR_GRACE_US >= MAX_MISSING_FRAME_WAIT_MICROS
+        val due = next.firstArrivalMicros + if (longPath) REORDER_GRACE_MICROS else SUCCESSOR_GRACE_US
+        if (nowUs < due) {
+            nextReorderCheckMicros = minOf(nextReorderCheckMicros, due)
+            return null
+        }
+        if (nowUs - gapStartMicros >= effectiveGapWaitMicros(null, nowUs) - REORDER_GRACE_MICROS) return null
+        if (repairBudget.grant(nowUs, 1, blocking = true, key = false, noProgress = false) == 0) return null
+        headProbeId = id
+        headProbes++
+        repairRequests++
+        requestedChunks++
+        return NackRequest(id, listOf(0))
+    }
+
+    // 3500 +69a5b0 checks the send time of the *immediate* successor.
+    // For a keyframe tail, the sender can filter young requests for 60 ms
+    // unless that successor has already been leaving for at least 15 ms.
+    // Use only local receive times, never compare the two devices' clocks.
+    private fun confirmedKeyTail(asm: FrameAssembly, nowUs: Long): Boolean {
+        if (!asm.isKeyframe || asm.isCalmLane || asm.nackCount != 0 || asm.sendMicros <= 0 ||
+            asm.frameId == Int.MAX_VALUE || road() == RecoveryRoad.LEGACY
+        ) return false
+        val next = findSlotAssembly(asm.frameId + 1) ?: return false
+        if (next.sendMicros <= asm.sendMicros) return false
+        val due = maxOf(next.firstArrivalMicros, asm.lastArrivalMicros) + SUCCESSOR_GRACE_US
+        if (nowUs >= due) return true
+        nextReorderCheckMicros = minOf(nextReorderCheckMicros, due)
+        return false
+    }
+
+    private fun repairGraceMicros(asm: FrameAssembly, tail: Int, newerFrame: Boolean): Long {
+        val base = when {
             tail == 0 -> REORDER_GRACE_MICROS
             newerFrame -> PROACTIVE_NACK_GRACE_MICROS
             else -> NACK_STALL_MICROS
         }
-        if (stall < grace) {
+        // At 120 Hz the next video frame can arrive only ~8 ms later, before a reordered packet.
+        return if (repairWindow?.hz == 120 && asm.nackCount == 0 && !asm.isKeyframe && !asm.isCalmLane &&
+            asm.chunkCount - asm.receivedCount in 1..4
+        ) maxOf(base, HIGH_REFRESH_GRACE_MICROS) else base
+    }
+
+    private fun scheduleReorderCheck(asm: FrameAssembly) {
+        if (asm.nackCount == 0 && asm.interiorEnd > 0 && asm.remainingTailChunks() > 0) {
+            nextReorderCheckMicros = minOf(nextReorderCheckMicros, asm.interiorDue)
+        }
+        if (asm.nackCount == 0 && asm.remainingTailChunks() == 0) {
+            val grace = repairGraceMicros(asm, tail = 0, newerFrame = false)
+            nextReorderCheckMicros = minOf(nextReorderCheckMicros, asm.lastArrivalMicros + grace)
+        }
+    }
+
+    // Both the periodic timer and subsequent frames must honor the same reorder and retry windows.
+    private fun requestRepair(
+        asm: FrameAssembly, nowMicros: Long, newerFrame: Boolean, blocking: Boolean
+    ): NackRequest? {
+        if (asm.exhausted) return null
+        if (nowMicros < asm.deferUntilMicros) return null
+        val recoveringKey = blocking && asm.isKeyframe && !asm.isCalmLane && awaitingKeyframe &&
+            gapRoad != RecoveryRoad.LEGACY && gapRoad == road()
+        val sinceRequest = nowMicros - asm.lastNackMicros
+        val earlyBatch = asm.nackCount > 0 && sinceRequest < retryMicros
+        if (earlyBatch) {
+            val canAdvance = blocking && asm.keyBatchComplete &&
+                (recoveringKey || (swiping(nowMicros) && awaitingKeyframe) || progressingTransitionKey(asm, nowMicros))
+            if (!canAdvance || sinceRequest < MIN_NACK_RETRY_MICROS) return null
+        }
+        val stall = nowMicros - asm.lastArrivalMicros
+        val tail = asm.remainingTailChunks()
+        val earlyTail = blocking && tail > LARGE_TAIL_THRESHOLD && stall < LARGE_TAIL_NACK_STALL_MICROS &&
+            confirmedKeyTail(asm, nowMicros)
+        val grace = repairGraceMicros(asm, tail, newerFrame)
+        val flowing = !earlyTail && recoveringKey && tail > 0 && stall < grace && nowMicros >= asm.interiorDue
+        if (stall < grace && !flowing && !earlyTail) {
             scheduleReorderCheck(asm)
             return null
         }
         val missing = asm.collectMissingIndices(
-            includeTail = tail <= LARGE_TAIL_THRESHOLD || stall >= LARGE_TAIL_NACK_STALL_MICROS,
-            maxTailCount = MAX_TAIL_NACK_WINDOW
+            includeTail = earlyTail || !flowing && (tail <= LARGE_TAIL_THRESHOLD || stall >= LARGE_TAIL_NACK_STALL_MICROS),
+            maxTailCount = MAX_TAIL_NACK_WINDOW,
+            observedEnd = if (flowing) asm.interiorEnd else asm.chunkCount
         )
-        if (missing.isEmpty()) return null
-        if (asm.nackCount > 0) retries++
-        asm.nackCount++
-        asm.lastNackMicros = nowMicros
+        if (flowing) {
+            // Re-arm once for the next observed range, even if the first
+            // range filled by reordering. Never NACK an unsent tail here.
+            asm.interiorEnd = 0
+            asm.trackHoles(nowMicros)
+        }
+        if (missing.isEmpty()) {
+            if (flowing) scheduleReorderCheck(asm)
+            return null
+        }
+        val count = repairBudget.grant(
+            nowMicros, missing.size, blocking, asm.isKeyframe && !asm.isCalmLane,
+            noProgress = asm.unanswered > 0
+        )
+        if (count == 0) {
+            // An unsent request must not consume one of the frame's attempts.
+            asm.deferUntilMicros = nowMicros + TICK_INTERVAL
+            deferred++
+            return null
+        }
+        if (count < missing.size) limited++
+        if (largeTransitionKey(asm, nowMicros)) transitionBatches++
+        if (flowing) flowingRepairs++
+        if (earlyBatch) earlyKeyBatches++
+        if (asm.unanswered > 0) retries++
+        val batch = if (count == missing.size) missing else missing.take(count)
+        if (earlyTail && batch.last() > asm.highestReceivedChunkIdx) earlyKeyTails++
+        if (blocking && asm.nackCount == 0 && !asm.isKeyframe) {
+            // Snapshot one bounded RTT. Later pongs and repeated NACKs cannot renew this window.
+            asm.firstBlockingRepairUntilMicros = nowMicros + retryMicros
+        }
+        asm.noteRequest(nowMicros, batch)
         repairRequests++
-        requestedChunks += missing.size
-        return NackRequest(asm.frameId, missing)
+        requestedChunks += count
+        return NackRequest(asm.frameId, batch)
     }
 
     /** Recover missing pieces even if there is no subsequent motion or audio. */
@@ -1196,25 +1976,20 @@ internal class VideoFrameReassembler(
             val wait = effectiveGapWaitMicros(pred, nowMicros)
             val gapExpired = hasDeliveredFrame && gapStartMicros != 0L && nowMicros - gapStartMicros >= wait
             // On an idle screen let the final repair come back before requesting another IDR.
-            val repairsExhausted = pred != null && !pred.isCompleted && pred.nackCount >= pred.maxNacks &&
+            val repairsExhausted = pred != null && !pred.isCompleted && pred.exhausted &&
                 nowMicros - pred.firstArrivalMicros >= wait && nowMicros - pred.lastNackMicros >= retryMicros
-            if (gapExpired || repairsExhausted) {
-                clearNonKeyframeSlots()
-                awaitingKeyframe = true
-                gapStartMicros = 0L
-                lastKeyframeSignalMicros = nowMicros
+            if ((gapExpired || repairsExhausted) &&
+                !(hasDeliveredFrame && hasActiveInFlightKeyframe(nowMicros))
+            ) {
+                if (pred == null && nowMicros - gapStartMicros < MAX_MISSING_FRAME_WAIT_MICROS) fastGaps++
+                startGap(nowMicros)
                 return TickResult(emptyList(), true)
             }
         }
-        val nacks = ArrayList<NackRequest>(2)
-        for (asm in slotAssemblies) {
-            if (asm == null || asm.isCompleted) continue
-            if (awaitingKeyframe && (!asm.isKeyframe || asm.isCalmLane)) continue
-            requestRepair(asm, nowMicros, newerFrame = false)?.let { nacks.add(it) }
-        }
-        val reAsk = awaitingKeyframe && !hasActiveInFlightKeyframe(nowMicros) &&
-            nowMicros - lastKeyframeSignalMicros >= KEYFRAME_RETRY_MICROS
-        if (reAsk) lastKeyframeSignalMicros = nowMicros
+        if (lateUntilUs != 0L && nowMicros > lateUntilUs) clearNonKeyframeSlots()
+        val nacks = collectRepairs(nowMicros)
+        val reAsk = awaitingKeyframe && retryKeyframeDue(nowMicros)
+        if (reAsk) noteKeyframeRequest(nowMicros)
         return TickResult(nacks, reAsk)
     }
 
@@ -1271,15 +2046,32 @@ internal class VideoFrameReassembler(
         }
     }
 
-    private fun collectProactiveNacks(newerFrameId: Int, nowMicros: Long): List<NackRequest> {
-        if (activeCount <= 1) return emptyList()
+    /** Share pacing between the receive path and idle timer. Service the decoding dependency first. */
+    private fun collectRepairs(nowMicros: Long, newerFrameId: Int? = null): List<NackRequest> {
+        if (activeCount == 0 || (newerFrameId != null && activeCount <= 1 && gapStartMicros == 0L)) return emptyList()
+        val key = findNewestInFlightKeyframeId()
+        val blockingId = key ?: if (hasDeliveredFrame) highestDeliveredFrameId + 1 else null
+        val blockingAssembly = blockingId?.let { findSlotAssembly(it) }
+        // A host-initiated resolution switch can deliver a new IDR without a gap
+        // request. Reserve the existing repair budget for it while it is advancing.
+        val keyOnly = awaitingKeyframe ||
+            (key != null && blockingAssembly != null && progressingTransitionKey(blockingAssembly, nowMicros))
         var nacks: ArrayList<NackRequest>? = null
-        for (asm in slotAssemblies) {
-            if (asm == null || asm.isCompleted || asm.isCalmLane || asm.frameId >= newerFrameId) continue
-            if (isStale(asm.sendMicros) || (awaitingKeyframe && !asm.isKeyframe)) continue
-            val repair = requestRepair(asm, nowMicros, newerFrame = true) ?: continue
+        if (blockingAssembly == null && key == null) {
+            probeMissingHead(nowMicros)?.let { nacks = arrayListOf(it) }
+        }
+        fun collect(asm: FrameAssembly, blocking: Boolean) {
+            if (asm.isCompleted || isStale(asm.sendMicros)) return
+            if (newerFrameId != null && (asm.isCalmLane || asm.frameId >= newerFrameId)) return
+            if (keyOnly && asm.frameId != key) return
+            if (key != null && asm.frameId < key) return
+            val repair = requestRepair(asm, nowMicros, newerFrameId != null, blocking) ?: return
             if (nacks == null) nacks = ArrayList(2)
             nacks.add(repair)
+        }
+        if (blockingAssembly != null) collect(blockingAssembly, true)
+        for (asm in slotAssemblies) {
+            if (asm != null && asm.frameId != blockingId) collect(asm, false)
         }
         return nacks ?: emptyList()
     }
@@ -1344,6 +2136,9 @@ internal class VideoFrameReassembler(
             if (!slotUsed[i]) continue
             val asm = slotAssemblies[i] ?: continue
             if (!asm.isKeyframe || asm.isCompleted || asm.isCalmLane || isStale(asm.sendMicros)) continue
+            // A host-initiated format change can already be progressing
+            // without a local request. Do not replace it with a duplicate.
+            if (!awaitingKeyframe && progressingTransitionKey(asm, nowMicros)) return true
             if ((nowMicros - asm.lastArrivalMicros) < MAX_KEYFRAME_STALL_MICROS &&
                 (nowMicros - asm.firstArrivalMicros) < MAX_KEYFRAME_LIFETIME_MICROS
             ) {
@@ -1372,21 +2167,121 @@ internal class VideoFrameReassembler(
 
     private fun effectiveGapWaitMicros(pred: FrameAssembly?, nowMicros: Long): Long {
         return when {
-            pred == null -> MAX_MISSING_FRAME_WAIT_MICROS
+            pred == null || (!pred.isKeyframe && pred.frameId == headProbeId) -> {
+                // A partial reply to an index-zero probe cannot extend the
+                // original missing-picture deadline. Keep 3500's IDR path
+                // separate if the returned picture is itself a keyframe.
+                val motion = fingerMotionUs
+                if (motion != Long.MIN_VALUE && nowMicros - motion in 0L..300_000L &&
+                    gapStartMicros != 0L && nowMicros - gapStartMicros >= 45_000L &&
+                    activeCount >= 3 && road() != RecoveryRoad.LEGACY &&
+                    (2..4).all { findSlotAssembly(highestDeliveredFrameId + it)?.isCompleted == true }
+                ) maxOf(45_000L, retryMicros) else MAX_MISSING_FRAME_WAIT_MICROS
+            }
             isLargeActivelyPacing(pred, nowMicros) -> MAX_LARGE_FRAME_WAIT_MICROS
             else -> MAX_GAP_WAIT_MICROS
         }
     }
 
+    // A delayed first tail NACK can be due just as the frame-count limit is reached.
+    // Only relax that limit for one repairable reference with a continuous run of followers.
+    private fun waitingForFirstRepair(pred: FrameAssembly?, newestFrameId: Int, nowMicros: Long): Boolean {
+        if (pred == null || pred.isKeyframe || pred.isCompleted ||
+            pred.chunkCount - pred.receivedCount !in 1..MAX_TAIL_NACK_WINDOW ||
+            activeCount >= maxInFlightAssemblies || newestFrameId - highestDeliveredFrameId > activeCount
+        ) return false
+        if (pred.nackCount == 0) {
+            // onChunk checks for escalation before collectRepairs. Let this packet trigger
+            // the first large-tail request if the idle tick didn't run at exactly 60 ms.
+            val stall = nowMicros - pred.lastArrivalMicros
+            if (pred.remainingTailChunks() <= LARGE_TAIL_THRESHOLD || nowMicros < pred.deferUntilMicros ||
+                stall < LARGE_TAIL_NACK_STALL_MICROS || stall >= LARGE_TAIL_NACK_STALL_MICROS + TICK_INTERVAL
+            ) return false
+        } else if (nowMicros >= pred.firstBlockingRepairUntilMicros) return false
+
+        var ready = 0
+        for (asm in slotAssemblies) {
+            if (asm != null && asm.frameId > pred.frameId && asm.frameId < newestFrameId && asm.isCompleted) {
+                ready++
+            }
+        }
+        return ready == newestFrameId - pred.frameId - 1
+    }
+
     private fun shouldEscalateToKeyframe(newestFrameId: Int, nowMicros: Long): Boolean {
+        // After resuming, an independent K200 can already be arriving while 101..199
+        // are absent. Keep its followers and avoid requesting a second IDR then.
+        if (hasActiveInFlightKeyframe(nowMicros)) return false
         val gapFrames = newestFrameId - highestDeliveredFrameId
         val pred = findSlotAssembly(highestDeliveredFrameId + 1)
         val elapsed = nowMicros - gapStartMicros
         if (isLargeActivelyPacing(pred, nowMicros) && elapsed < MAX_LARGE_FRAME_WAIT_MICROS) {
             return false
         }
-        if (gapFrames > MAX_REORDER_GAP_FRAMES) return true
-        return elapsed >= effectiveGapWaitMicros(pred, nowMicros)
+        if (elapsed >= effectiveGapWaitMicros(pred, nowMicros)) {
+            if (pred == null && elapsed < MAX_MISSING_FRAME_WAIT_MICROS) fastGaps++
+            return true
+        }
+        return gapFrames > reorderFrames() && !waitingForFirstRepair(pred, newestFrameId, nowMicros)
+    }
+
+    private fun invalidateFirstPieceWait() {
+        firstPieceWait?.invalidate()
+        if (lateUntilUs != 0L) clearNonKeyframeSlots()
+    }
+
+    private fun startGap(nowUs: Long) {
+        // Do not postpone the first IDR. For one already requested repair,
+        // allow a late reply to finish the old reference chain in parallel.
+        val until = lateRepairDeadline(nowUs)
+        if (until == 0L) clearNonKeyframeSlots() else {
+            lateUntilUs = until
+            lateLastId = highestDeliveredFrameId + activeCount
+        }
+        awaitingKeyframe = true
+        gapStartMicros = 0L
+        noteKeyframeRequest(nowUs)
+    }
+
+    private fun lateRepairDeadline(nowUs: Long): Long {
+        if (!hasDeliveredFrame || repairWindow == null || inTransition(nowUs) ||
+            activeCount !in 2..MAX_RESUME_FRAMES || highestDeliveredFrameId > Int.MAX_VALUE - activeCount ||
+            newestSendMicros <= 0L || road() != RecoveryRoad.TAILSCALE
+        ) return 0L
+        val pred = findSlotAssembly(highestDeliveredFrameId + 1) ?: return 0L
+        if (pred.isCompleted || pred.nackCount == 0 || pred.frameId == headProbeId ||
+            pred.chunkCount - pred.receivedCount !in 1..4 || pred.lastNackMicros > nowUs
+        ) return 0L
+        // Bound both burst size and lifetime. Only an intact chain of small
+        // motion pictures may resume; no parameter changes or assumed IDs.
+        var stamp = newestSendMicros
+        for (step in 1..activeCount) {
+            val frame = findSlotAssembly(highestDeliveredFrameId + step) ?: return 0L
+            if (frame.isKeyframe || frame.flags and 0x06 != 0 || frame.inlineParamSets.isNotEmpty() ||
+                frame.chunkCount > LARGE_FRAME_CHUNK_THRESHOLD || frame.sendMicros <= stamp ||
+                step > 1 && !frame.isCompleted
+            ) return 0L
+            stamp = frame.sendMicros
+        }
+        val remains = retryMicros + TICK_INTERVAL - (nowUs - pred.lastNackMicros)
+        if (remains <= 0L) return 0L
+        return nowUs + minOf(LATE_REPAIR_US, remains)
+    }
+
+    private fun acceptLatePiece(id: Int, flags: Int, stamp: Long, nowUs: Long): Boolean {
+        val expected = highestDeliveredFrameId + 1
+        val pred = findSlotAssembly(expected)
+        if (nowUs > lateUntilUs || id != expected || pred == null || flags != pred.flags ||
+            stamp != pred.sendMicros || lateLastId - highestDeliveredFrameId != activeCount ||
+            gapProfileHz == null || gapProfileHz != repairWindow?.hz || inTransition(nowUs) ||
+            road() != RecoveryRoad.TAILSCALE
+        ) {
+            clearNonKeyframeSlots()
+            return false
+        }
+        // onChunk already checked ID, PTS and chunk count. Only a complete
+        // predecessor can take the ordinary drainConsecutiveReadyFrames path.
+        return true
     }
 
     private fun enterKeyframeRecovery(
@@ -1394,10 +2289,7 @@ internal class VideoFrameReassembler(
         extractedParamSets: List<ByteArray>,
         nowMicros: Long
     ): Result.Incomplete {
-        clearNonKeyframeSlots()
-        awaitingKeyframe = true
-        gapStartMicros = 0L
-        lastKeyframeSignalMicros = nowMicros
+        startGap(nowMicros)
         return Result.Incomplete(
             frameId = frameId,
             inlineParamSets = extractedParamSets,
@@ -1414,6 +2306,10 @@ internal class VideoFrameReassembler(
     }
 
     private fun clearNonKeyframeSlots() {
+        earlyParity = null
+        lateUntilUs = 0L
+        lateLastId = -1
+        headProbeId = -1
         for (i in 0 until maxInFlightAssemblies) {
             if (slotUsed[i] && slotAssemblies[i]?.isKeyframe != true) {
                 removeSlot(i)
@@ -1422,6 +2318,8 @@ internal class VideoFrameReassembler(
     }
 
     private fun clearSlots() {
+        headProbeId = -1
+        resetRecoveryEvidence()
         nextReorderCheckMicros = Long.MAX_VALUE
         for (i in 0 until maxInFlightAssemblies) {
             slotUsed[i] = false
@@ -1438,18 +2336,25 @@ internal class VideoFrameReassembler(
         private const val MAX_TAIL_NACK_WINDOW = 24
         private const val PROACTIVE_NACK_GRACE_MICROS = 12_000L // 12ms reorder grace before first NACK
         private const val REORDER_GRACE_MICROS = 8_000L
+        private const val HIGH_REFRESH_GRACE_MICROS = 16_000L
+        private const val SUCCESSOR_GRACE_US = 16_000L
+        private const val RETRY_MARGIN_US = 10_000L
         private const val MIN_NACK_RETRY_MICROS = 30_000L
         private const val MAX_NACK_RETRY_MICROS = 90_000L
         private const val NACK_STALL_MICROS = 20_000L           // 20ms idle stall triggers interior / small-tail NACK
         private const val LARGE_TAIL_NACK_STALL_MICROS = 60_000L // 60ms idle stall before NACKing large paced tail
         private const val ACTIVE_PACING_WINDOW_MICROS = 45_000L // Large frame receiving chunks within 45ms is actively pacing
-        private const val MAX_REORDER_GAP_FRAMES = 8            // Hold at most 8 ahead-of-order frames
-        private const val MAX_RECOVERY_FOLLOW_FRAMES = 4        // Buffer up to 4 follow-up P-frames behind an in-flight recovery keyframe
+        private const val TICK_INTERVAL = 15_000L
         private const val MAX_GAP_WAIT_MICROS = 150_000L        // 150ms max wait when missing frame is being NACKed
         private const val MAX_LARGE_FRAME_WAIT_MICROS = 350_000L // 350ms max wait when large Retina keyframe/still is actively pacing
         private const val MAX_MISSING_FRAME_WAIT_MICROS = 90_000L // 90ms max wait if entire frame vanished
         private const val MAX_KEYFRAME_STALL_MICROS = 200_000L  // Consider in-flight recovery keyframe stalled after 200ms silence
         private const val MAX_KEYFRAME_LIFETIME_MICROS = 600_000L // Hard cap before giving up on an in-flight recovery keyframe
-        private const val KEYFRAME_RETRY_MICROS = 700_000L      // Re-ask keyframe at most every 700ms to prevent congestion storms
+        private const val TRANSITION_MICROS = 12_000_000L
+        private const val TRANSITION_KEY_LIFETIME_MICROS = 1_200_000L
+        private const val LATE_REPAIR_US = 60_000L
+        private const val MAX_RESUME_FRAMES = 4
+        private const val FIRST_KEYFRAME_RETRY_MICROS = 350_000L
+        private const val KEYFRAME_RETRY_MICROS = 700_000L      // sustained retry interval
     }
 }

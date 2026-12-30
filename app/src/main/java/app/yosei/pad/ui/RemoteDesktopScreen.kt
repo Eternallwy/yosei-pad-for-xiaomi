@@ -3,9 +3,18 @@ package app.yosei.pad.ui
 import android.content.ClipData
 import android.graphics.SurfaceTexture
 import android.view.DragEvent
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -52,14 +61,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -89,14 +97,16 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import app.yosei.pad.input.AppShortcuts
 import app.yosei.pad.input.CustomKeyItem
 import app.yosei.pad.input.CustomKeyStore
 import app.yosei.pad.input.GamepadSnapshot
 import app.yosei.pad.input.MacKeyMap
+import app.yosei.pad.input.forFrontApp
 import app.yosei.pad.input.TouchInputController
+import app.yosei.pad.input.KeyboardPanel
 import app.yosei.pad.input.TouchMode
+import app.yosei.pad.protocol.NativeCursorMode
 import app.yosei.pad.media.HevcVideoDecoder
 import app.yosei.pad.media.VideoStats
 import app.yosei.pad.protocol.AgentAskRequest
@@ -108,6 +118,7 @@ import app.yosei.pad.protocol.MacUnlockSessionState
 import app.yosei.pad.protocol.MacWindowItem
 import app.yosei.pad.protocol.QualityMode
 import app.yosei.pad.protocol.RemoteCursorState
+import app.yosei.pad.protocol.MacDesktopFeatures
 import app.yosei.pad.protocol.SessionState
 import app.yosei.pad.protocol.SystemEdgeState
 import app.yosei.pad.protocol.YoseiWire
@@ -128,9 +139,11 @@ private val AGENT_COLORS = listOf(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RemoteDesktopScreen(
+    localSheetOpen: Boolean,
+    onOverlayChanged: (Boolean) -> Unit,
     connected: SessionState.Connected,
+    desktopFeatures: MacDesktopFeatures,
     videoStatsFlow: StateFlow<VideoStats>,
-    udpActive: Boolean,
     logicalWidth: Int,
     logicalHeight: Int,
     cursorStateFlow: StateFlow<RemoteCursorState>,
@@ -141,6 +154,7 @@ fun RemoteDesktopScreen(
     preferences: PadPreferences,
     macApps: List<MacAppItem>,
     macWindows: List<MacWindowItem>,
+    readingWindows: Boolean,
     customKeys: List<CustomKeyItem>,
     edgeState: SystemEdgeState,
     agentState: AgentSessionState,
@@ -164,12 +178,12 @@ fun RemoteDesktopScreen(
     onSwitchToKeysOnly: () -> Unit,
     onOpenSettings: (SettingsPage) -> Unit,
     onTriggerManualUnlock: () -> Unit = {},
-    onSetScalePreset: (ScalePreset) -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onSetQualityMode: (QualityMode) -> Unit,
     onSetBesideMode: (Boolean) -> Unit,
-    onBringWindowsHere: (Int?) -> Unit,
-    onRefreshAppsWindows: () -> Unit,
+    onOpenMacWindows: (Boolean) -> Boolean,
+    onChooseMacWindow: (MacWindowItem) -> Unit,
+    onDismissMacWindows: () -> Unit,
     onActivateMacApp: (String) -> Unit,
     onSetAudioDestination: (AudioDestination) -> Unit,
     onSetGameOverlayMode: (GameSessionOverlayMode) -> Unit,
@@ -192,47 +206,48 @@ fun RemoteDesktopScreen(
     val imeFocusRequester = remember { FocusRequester() }
 
     var showSessionPanel by remember { mutableStateOf(false) }
+    val panelTransition = remember { MutableTransitionState(false) }
+    panelTransition.targetState = showSessionPanel
+    // Keep input and remote IME forwarding suppressed through the very last exit frame.
+    val panelPresent = showSessionPanel || panelTransition.currentState || !panelTransition.isIdle
     var showShortcutsMenu by remember { mutableStateOf(false) }
     var showAppSwitcher by remember { mutableStateOf(false) }
-    var keyboardOpen by remember { mutableStateOf(false) }
+    var windowsOnly by remember { mutableStateOf(false) }
+    val hardware = LocalInputHardware.current
+    var keyboardPanel by remember { mutableStateOf(KeyboardPanel.HIDDEN) }
+    val keyboardOpen = keyboardPanel.visible
 
     // Back also toggles controls on tablets that reserve multi-finger gestures.
     BackHandler(enabled = !keyboardOpen &&
-        !showSessionPanel && !showShortcutsMenu && !showAppSwitcher &&
+        !panelPresent && !showShortcutsMenu && !showAppSwitcher &&
         !(preferences.gameOverlayMode == GameSessionOverlayMode.CONTROLLER &&
             preferences.controllerPlacement == ControllerInSessionPlacement.CONTROLLER_ONLY)
     ) { onToggleControls() }
 
-    BackHandler(enabled = showSessionPanel || showShortcutsMenu || showAppSwitcher || keyboardOpen) {
+    BackHandler(enabled = panelPresent || showShortcutsMenu || showAppSwitcher || keyboardOpen) {
         when {
             showShortcutsMenu -> showShortcutsMenu = false
             showAppSwitcher -> showAppSwitcher = false
-            showSessionPanel -> showSessionPanel = false
-            keyboardOpen -> keyboardOpen = false
+            panelPresent -> showSessionPanel = false
+            keyboardOpen -> keyboardPanel = keyboardPanel.dismiss(macTextFieldFocused)
         }
     }
 
-    // Dismiss soft keyboard automatically whenever an in-window glass overlay opens so IME never overlaps it
-    LaunchedEffect(showSessionPanel, showAppSwitcher, showShortcutsMenu) {
-        if (showSessionPanel || showAppSwitcher || showShortcutsMenu) {
-            keyboardOpen = false
-        }
-    }
     var showContextKeysRow by remember { mutableStateOf(true) }
     var agentBannerExpanded by remember { mutableStateOf(false) }
     var recordCustomKeyForBundle by remember { mutableStateOf<String?>(null) }
+    val localOverlay = localSheetOpen || panelPresent || showShortcutsMenu || showAppSwitcher ||
+        keyboardOpen || recordCustomKeyForBundle != null || agentState.pendingAsk != null
+    DisposableEffect(localOverlay) {
+        onOverlayChanged(localOverlay)
+        onDispose { if (localOverlay) onOverlayChanged(false) }
+    }
 
     var liveTextureView by remember { mutableStateOf<TextureView?>(null) }
     var videoBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     var externalDragHovering by remember { mutableStateOf(false) }
 
-    // §8.9 Auto-show/hide keyboard when Mac text field focus changes
-    LaunchedEffect(macTextFieldFocused, preferences.showKeyboardOnTextField) {
-        if (preferences.showKeyboardOnTextField) {
-            keyboardOpen = macTextFieldFocused
-        }
-    }
-    val needGlassBackdrop = showSessionPanel || showShortcutsMenu || showAppSwitcher ||
+    val needGlassBackdrop = panelPresent || showShortcutsMenu || showAppSwitcher ||
         keyboardOpen || viewportZoom > 1.02f || agentState.pendingAsk != null
     val glassBackdrop = rememberLiveVideoBackdrop(
         textureView = liveTextureView,
@@ -250,6 +265,16 @@ fun RemoteDesktopScreen(
     val frontBundleId = frontApp?.bundleId
     val (appGroupName, appShortcuts) = remember(frontBundleId) {
         AppShortcuts.forBundle(frontBundleId)
+    }
+
+    val editingOverlay = localSheetOpen || panelPresent || showShortcutsMenu || showAppSwitcher ||
+        recordCustomKeyForBundle != null || agentState.pendingAsk != null ||
+        (preferences.gameOverlayMode == GameSessionOverlayMode.CONTROLLER &&
+            preferences.controllerPlacement == ControllerInSessionPlacement.CONTROLLER_ONLY)
+    val composing = imeFieldValue.composition != null
+    LaunchedEffect(macTextFieldFocused, preferences.showKeyboardOnTextField, hardware.keyboard, editingOverlay, composing) {
+        keyboardPanel = keyboardPanel.update(macTextFieldFocused, preferences.showKeyboardOnTextField,
+            hardware.keyboard, editingOverlay, composing)
     }
 
     LaunchedEffect(keyboardOpen) {
@@ -368,9 +393,15 @@ fun RemoteDesktopScreen(
                         contentDesc = if (isZh) "键盘" else "Keyboard",
                         onClick = {
                             onHapticApp()
-                            keyboardOpen = !keyboardOpen
+                            keyboardPanel = keyboardPanel.toggle(macTextFieldFocused)
                         }
                     )
+                    if (hardware.keyboard && preferences.showEscWithPhysicalKeyboard && !keyboardOpen) {
+                        MacKeyRowPill("Esc") {
+                            onHapticKey()
+                            onSendKeyTap(MacKeyMap.KVK_ESCAPE, 0L)
+                        }
+                    }
                 }
 
                 // Center subtle telemetry / live mic dot
@@ -517,6 +548,8 @@ fun RemoteDesktopScreen(
                             liveTextureView = this
                             onTextureViewReady(this)
                             var currentSurface: Surface? = null
+                            val desktopGeneration = desktopFeatures.state.value.generation
+                            var awaitingPresentation = !desktopFeatures.state.value.framePresented
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                                     currentSurface?.release()
@@ -527,10 +560,13 @@ fun RemoteDesktopScreen(
                                 }
 
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                    touchController.onNativeSurfaceSizeChanged(width, height)
                                     // MediaCodec renders directly into the same SurfaceTexture; no reconfigure needed
                                 }
 
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    touchController.cancelNativeTouch()
+                                    desktopFeatures.wallpaper.surfaceDetached()
                                     liveTextureView = null
                                     onTextureViewReady(null)
                                     decoder.attachSurface(null)
@@ -539,10 +575,29 @@ fun RemoteDesktopScreen(
                                     return true
                                 }
 
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                    decoder.stills.paintedMotion(st.timestamp)
+                                    if (awaitingPresentation && decoder.surfaceStats(st.timestamp) != null) {
+                                        awaitingPresentation = false
+                                        desktopFeatures.framePresented(desktopGeneration)
+                                    }
+                                    val wallpaper = desktopFeatures.wallpaper
+                                    val transition = wallpaper.view.value
+                                    if (transition.localResize) {
+                                        if (transition.liveBridge || transition.imageFrames != null) {
+                                            val pts = st.timestamp
+                                            wallpaper.rendered(decoder.surfaceStats(pts), transition, pts)
+                                        } else wallpaper.rendered(decoder.stats.value, transition)
+                                    }
+                                }
                             }
                             setOnTouchListener { v, ev ->
-                                touchController.onTouchEvent(ev, v.width, v.height)
+                                val consumed = touchController.onTouchEvent(ev, v.width, v.height)
+                                // Request per-gesture low-latency input only after a native grant.
+                                if (ev.actionMasked == MotionEvent.ACTION_DOWN && touchController.hasNativeGesture) {
+                                    v.requestUnbufferedDispatch(ev)
+                                }
+                                consumed
                             }
                             setOnHoverListener { v, ev ->
                                 touchController.onHoverEvent(ev, v.width, v.height)
@@ -576,7 +631,7 @@ fun RemoteDesktopScreen(
                                     else -> true
                                 }
                             }
-                        }
+                        }.let { live -> decoder.stills.wrap(live) }
                     },
                     modifier = Modifier
                         .fillMaxSize()
@@ -588,6 +643,9 @@ fun RemoteDesktopScreen(
                             scaleY = viewportZoom
                         )
                 )
+
+                // Short transition on a real canvas change or an explicit host hold.
+                WallpaperTransition(desktopFeatures)
 
                 // §6.7 Cross-App Drag & Drop hover outline
                 if (externalDragHovering) {
@@ -621,6 +679,7 @@ fun RemoteDesktopScreen(
                 // never recompose RemoteDesktopScreen or MainActivity!
                 RemoteCursorOverlay(
                     cursorStateFlow = cursorStateFlow,
+                    nativeModeFlow = touchController.nativeCursorMode,
                     touchMode = preferences.touchMode,
                     pointerLifted = pointerLifted,
                     viewW = viewW,
@@ -913,7 +972,8 @@ fun RemoteDesktopScreen(
 
             // §10 On-Screen Game Controller Overlay (when Games = Controller & Placement = On Screen)
             if (preferences.gameOverlayMode == GameSessionOverlayMode.CONTROLLER &&
-                preferences.controllerPlacement == ControllerInSessionPlacement.ON_SCREEN
+                preferences.controllerPlacement == ControllerInSessionPlacement.ON_SCREEN &&
+                !(hardware.gamepad && preferences.gamepadEnabled)
             ) {
                 ScreenGamepadOverlay(
                     skin = preferences.controllerSkin,
@@ -983,7 +1043,7 @@ fun RemoteDesktopScreen(
                                     },
                                     onLongClick = {
                                         onHapticApp()
-                                        recordCustomKeyForBundle = frontBundleId ?: appGroupName
+                                        recordCustomKeyForBundle = frontBundleId.orEmpty()
                                     }
                                 )
                             ) {
@@ -996,7 +1056,7 @@ fun RemoteDesktopScreen(
                             }
                         }
                         // User custom keys appended at end (§7.4)
-                        customKeys.filter { it.bundleId == null || it.bundleId == frontBundleId }.forEach { ck ->
+                        customKeys.forFrontApp(frontBundleId).forEach { ck ->
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = palette.accent.copy(alpha = 0.28f),
@@ -1034,8 +1094,8 @@ fun RemoteDesktopScreen(
                     }
                     MacKeyRowPill(frontApp?.name?.take(8) ?: "Apps") {
                         onHapticApp()
-                        onRefreshAppsWindows()
-                        showAppSwitcher = true
+                        windowsOnly = false
+                        showAppSwitcher = onOpenMacWindows(false)
                     }
                     MacKeyRowPill(
                         label = if (isZh) "App 按键" else "App Keys",
@@ -1074,7 +1134,7 @@ fun RemoteDesktopScreen(
                     }
                     MacKeyRowIconPill(YoseiIcons.KeyboardHide, contentDesc = if (isZh) "收起键盘" else "Hide Keyboard") {
                         onHapticApp()
-                        keyboardOpen = false
+                        keyboardPanel = keyboardPanel.dismiss(macTextFieldFocused)
                     }
                 }
             }
@@ -1100,8 +1160,8 @@ fun RemoteDesktopScreen(
                             .fillMaxHeight()
                             .clickable {
                                 onHapticApp()
-                                onRefreshAppsWindows()
-                                showAppSwitcher = true
+                                windowsOnly = false
+                                showAppSwitcher = onOpenMacWindows(false)
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -1189,44 +1249,54 @@ fun RemoteDesktopScreen(
     }
 
     // §5 True In-Window Liquid-Glass "会话" Panel (real live Mac video blur & refraction!)
-    // Only the panel needs frequent bitrate, FPS and microphone updates.
-    if (showSessionPanel) {
-        val videoStats by videoStatsFlow.collectAsState()
+    AnimatedVisibility(visibleState = panelTransition,
+        enter = fadeIn(tween(160)), exit = fadeOut(tween(150))) {
         val micLevel by micLevelFlow.collectAsState()
-        SessionPanelSheet(
-            connected = connected,
-            videoStats = videoStats,
-            udpActive = udpActive,
-            logicalWidth = logicalWidth,
-            logicalHeight = logicalHeight,
-            preferences = preferences,
-            edgeState = edgeState,
-            audioDestination = audioDestination,
-            micActive = micActive,
-            micLevel = micLevel,
-            backdrop = glassBackdrop,
-            onDismiss = { showSessionPanel = false },
-            onToggleMic = onToggleMic,
-            onSwitchToKeysOnly = onSwitchToKeysOnly,
-            onOpenSettings = { onOpenSettings(SettingsPage.MAIN) },
-            onOpenGesturesGuide = { onOpenSettings(SettingsPage.GESTURES) },
-            onDisconnect = onDisconnect,
-            onSetScalePreset = onSetScalePreset,
-            onToggleEdge = onToggleEdge,
-            onSetTouchMode = onSetTouchMode,
-            onSetQualityMode = onSetQualityMode,
-            onSetBesideMode = onSetBesideMode,
-            onBringWindowsHere = { onBringWindowsHere(null) },
-            onSetAudioDestination = onSetAudioDestination,
-            onSetGameOverlayMode = onSetGameOverlayMode
-        )
+        CompositionLocalProvider(LocalMenuActive provides showSessionPanel) {
+            Box(Modifier.fillMaxSize().menuInput(showSessionPanel)) {
+                SessionPanelSheet(
+                    connected = connected,
+                    desktopFeatures = desktopFeatures,
+                    modifier = Modifier.animateEnterExit(
+                        enter = slideInHorizontally(tween(250)) { it / 2 },
+                        exit = slideOutHorizontally(tween(170)) { it / 2 }
+                    ),
+                    preferences = preferences,
+                    edgeState = edgeState,
+                    audioDestination = audioDestination,
+                    micActive = micActive,
+                    micLevel = micLevel,
+                    backdrop = glassBackdrop,
+                    onDismiss = { showSessionPanel = false },
+                    onToggleMic = onToggleMic,
+                    onSwitchToKeysOnly = onSwitchToKeysOnly,
+                    onOpenSettings = { onOpenSettings(SettingsPage.MAIN) },
+                    onOpenGesturesGuide = { onOpenSettings(SettingsPage.GESTURES) },
+                    onScreenInfo = { onOpenSettings(SettingsPage.SCREENS_INFO) },
+                    onDisconnect = onDisconnect,
+                    onToggleEdge = onToggleEdge,
+                    onSetTouchMode = onSetTouchMode,
+                    onSetQualityMode = onSetQualityMode,
+                    onSetBesideMode = onSetBesideMode,
+                    onBringWindowsHere = {
+                        if (onOpenMacWindows(true)) {
+                            showSessionPanel = false
+                            windowsOnly = true
+                            showAppSwitcher = true
+                        }
+                    },
+                    onSetAudioDestination = onSetAudioDestination,
+                    onSetGameOverlayMode = onSetGameOverlayMode
+                )
+            }
+        }
     }
 
     // §7.3 Scrollable Grouped Shortcuts Liquid-Glass Menu (plate 11-keyboard.png right)
     if (showShortcutsMenu) {
         ShortcutsPopoverOverlay(
             isZh = isZh,
-            customKeys = customKeys,
+            customKeys = customKeys.forFrontApp(frontBundleId),
             backdrop = glassBackdrop,
             onTrigger = { vk, mods ->
                 showShortcutsMenu = false
@@ -1239,8 +1309,11 @@ fun RemoteDesktopScreen(
 
     // Live Mac App & Window Switcher Liquid-Glass Overlay
     if (showAppSwitcher) {
+        DisposableEffect(Unit) { onDispose { onDismissMacWindows() } }
         MacAppSwitcherOverlay(
             isZh = isZh,
+            windowsOnly = windowsOnly,
+            readingWindows = readingWindows,
             macApps = macApps,
             macWindows = macWindows,
             backdrop = glassBackdrop,
@@ -1248,9 +1321,9 @@ fun RemoteDesktopScreen(
                 showAppSwitcher = false
                 onActivateMacApp(bundle)
             },
-            onBringWindow = { id ->
+            onBringWindow = { item ->
                 showAppSwitcher = false
-                onBringWindowsHere(id)
+                onChooseMacWindow(item)
             },
             onDismiss = { showAppSwitcher = false }
         )
@@ -1258,10 +1331,8 @@ fun RemoteDesktopScreen(
 
     // §7.4 Long-press App Key -> Quick Record Custom Shortcut for Frontmost Mac App
     recordCustomKeyForBundle?.let { bundle ->
-        RecordAppShortcutDialog(
-            bundleLabel = frontApp?.name ?: bundle,
-            bundleId = frontBundleId,
-            isZh = isZh,
+        ShortcutEditor(
+            zh = isZh, apps = macApps, initialBundle = bundle,
             onSave = { item ->
                 onAddCustomKey(item)
                 recordCustomKeyForBundle = null
@@ -1511,11 +1582,13 @@ private fun ShortcutsPopoverOverlay(
 @Composable
 private fun MacAppSwitcherOverlay(
     isZh: Boolean,
+    windowsOnly: Boolean,
+    readingWindows: Boolean,
     macApps: List<MacAppItem>,
     macWindows: List<MacWindowItem>,
     backdrop: LiveBackdropSnapshot?,
     onActivateApp: (String) -> Unit,
-    onBringWindow: (Int?) -> Unit,
+    onBringWindow: (MacWindowItem) -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalYoseiPalette.current
@@ -1556,7 +1629,9 @@ private fun MacAppSwitcherOverlay(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (isZh) "切换 Mac App 与窗口" else "Mac Apps & Windows",
+                        text = if (windowsOnly) {
+                            if (isZh) "将窗口移到这里" else "Bring Windows Here"
+                        } else if (isZh) "切换 Mac App 与窗口" else "Mac Apps & Windows",
                         color = palette.textPrimary,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
@@ -1578,7 +1653,16 @@ private fun MacAppSwitcherOverlay(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (macApps.isEmpty()) {
+                    if (windowsOnly) {
+                        if (macWindows.isEmpty()) {
+                            val hint = if (readingWindows) {
+                                if (isZh) "正在读取普通窗口…" else "Looking for windows…"
+                            } else {
+                                if (isZh) "Mac 暂未返回可移动的普通窗口" else "No movable windows reported by Mac"
+                            }
+                            Text(hint, color = palette.textPrimary.copy(alpha = 0.65f), fontSize = 13.sp)
+                        }
+                    } else if (macApps.isEmpty()) {
                         Text(if (isZh) "正在等待 Mac 同步运行中的 App…" else "Waiting for Mac apps…", color = palette.textPrimary.copy(alpha = 0.65f), fontSize = 13.sp)
                     } else {
                         macApps.forEach { app ->
@@ -1629,101 +1713,22 @@ private fun MacAppSwitcherOverlay(
                             NestedLiquidGlass(
                                 cornerRadius = 12.dp,
                                 fillColor = Color.White.copy(alpha = if (palette.isDark) 0.10f else 0.34f),
-                                onClick = { onBringWindow(w.id) },
+                                onClick = { onBringWindow(w) },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(w.title, color = palette.textPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    val label = if (w.targeted) {
+                                        val app = macApps.firstOrNull { it.bundleId == w.bundleId }?.name ?: w.bundleId
+                                        if (w.title.isBlank() || w.title == app) app else "$app · ${w.title}"
+                                    } else w.title
+                                    Text(label, color = palette.textPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                     Text(if (isZh) "移到这里" else "Bring Here", color = palette.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RecordAppShortcutDialog(
-    bundleLabel: String,
-    bundleId: String?,
-    isZh: Boolean,
-    onSave: (CustomKeyItem) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val palette = LocalYoseiPalette.current
-    var name by remember { mutableStateOf("") }
-    var keyChar by remember { mutableStateOf("F") }
-    var mods by remember { mutableLongStateOf(MacKeyMap.MOD_COMMAND) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = palette.surfaceElevated,
-            border = BorderStroke(1.dp, palette.borderSubtle),
-            modifier = Modifier.width(400.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = if (isZh) "为「$bundleLabel」添加快捷键" else "Add Shortcut for $bundleLabel",
-                    color = palette.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        singleLine = true,
-                        label = { Text(if (isZh) "名称" else "Name") },
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = keyChar,
-                        onValueChange = { keyChar = it.take(1).uppercase() },
-                        singleLine = true,
-                        label = { Text(if (isZh) "键" else "Key") },
-                        modifier = Modifier.width(76.dp)
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        Triple(YoseiIcons.KeyControl, "Control", MacKeyMap.MOD_CONTROL),
-                        Triple(YoseiIcons.KeyOption, "Option", MacKeyMap.MOD_OPTION),
-                        Triple(YoseiIcons.KeyShift, "Shift", MacKeyMap.MOD_SHIFT),
-                        Triple(YoseiIcons.KeyCommand, "Command", MacKeyMap.MOD_COMMAND)
-                    ).forEach { (vec, desc, bit) ->
-                        BronzeIconSegmentChip(vec, desc, (mods and bit) != 0L, { mods = mods xor bit }, Modifier.weight(1f))
-                    }
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    OutlinedButton(onClick = onDismiss, shape = CircleShape) {
-                        Text(if (isZh) "取消" else "Cancel", color = palette.textPrimary)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = {
-                            val ch = keyChar.firstOrNull() ?: return@Button
-                            val vk = charToMacVk(ch) ?: return@Button
-                            onSave(
-                                CustomKeyItem(
-                                    id = "ck_${System.currentTimeMillis()}",
-                                    label = name.ifBlank { CustomKeyStore.formatShortcutBadge(vk, mods) },
-                                    macVk = vk,
-                                    mods = mods,
-                                    bundleId = bundleId
-                                )
-                            )
-                        },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White)
-                    ) {
-                        Text(if (isZh) "保存" else "Save")
                     }
                 }
             }
@@ -1786,12 +1791,15 @@ fun AgentAskCard(
 @Composable
 private fun RemoteCursorOverlay(
     cursorStateFlow: StateFlow<RemoteCursorState>,
+    nativeModeFlow: StateFlow<NativeCursorMode>,
     touchMode: TouchMode,
     pointerLifted: Boolean,
     viewW: Int,
     viewH: Int,
     viewportZoom: Float
 ) {
+    val nativeMode by nativeModeFlow.collectAsState()
+    if (nativeMode.hidesCursor(touchMode == TouchMode.DIRECT, pointerLifted)) return
     val cursorState by cursorStateFlow.collectAsState()
     if (!cursorState.visible || (touchMode == TouchMode.DIRECT && cursorState.bitmap == null && !pointerLifted)) {
         return

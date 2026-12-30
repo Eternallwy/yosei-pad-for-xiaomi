@@ -24,6 +24,11 @@ class GamepadController(
 ) {
     private var state = GamepadSnapshot()
 
+    /** Clear held hardware inputs even if Android never delivered ACTION_UP on detach. */
+    internal fun reset() {
+        state = GamepadSnapshot()
+    }
+
     fun onKeyEvent(event: KeyEvent): Boolean {
         val src = event.source
         val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||

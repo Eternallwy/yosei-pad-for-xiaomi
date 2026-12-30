@@ -172,7 +172,7 @@ def check_inv7_trackpad_mouse_gate() -> None:
 def check_inv8_tailnet_stop_off_main_thread() -> None:
     mgr_file = JAVA_SRC / "app/yosei/pad/tailnet/BuiltInTailnetManager.kt"
     text = mgr_file.read_text(encoding="utf-8")
-    m = re.search(r"fun stop\(\)\s*\{([\s\S]*?)\n    \}", text)
+    m = re.search(r"fun stop\((?:after: Job\? = null)?\)\s*\{([\s\S]*?)\n    \}", text)
     if not m:
         fail("INV-8", "Could not locate BuiltInTailnetManager.stop()")
         return

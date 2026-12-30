@@ -209,9 +209,13 @@ class InputAndUiLogicTest {
             darkMode = true,
             connectOnLaunch = true,
             keepCellularReady = true,
-            scalePreset = ScalePreset.MORE_SPACE,
+            desktopSizes = DesktopSizes(DesktopStep.SPACE, mapOf("paired-key" to DesktopStep.ROOM), showAll = true),
             refreshHz = 120,
             qualityMode = QualityMode.LOW_DATA,
+            pictureBook = app.yosei.pad.protocol.PictureBook().put(
+                "paired-key", app.yosei.pad.protocol.PictureRoute.VPN_WIFI,
+                app.yosei.pad.protocol.PictureProfile(app.yosei.pad.protocol.PictureMode.MANUAL, 25, 60)
+            ),
             besideMode = false,
             fillWindows = false,
             showMacPreview = false,

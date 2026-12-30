@@ -8,12 +8,12 @@ import android.os.Build
 import android.util.Log
 import android.view.Surface
 import app.yosei.pad.protocol.YoseiWire
+import app.yosei.pad.protocol.ViewerPictureSupport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.nio.ByteBuffer
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 
 data class VideoStats(
@@ -38,12 +38,15 @@ data class VideoStats(
 class HevcVideoDecoder(
     private val onKeyframeNeeded: (() -> Unit)? = null
 ) {
+    internal val stills = StillRenderer()
+    internal var renderFilter: ((Long) -> Boolean)? = null
+    internal var onDecoderUnavailable: (() -> Unit)? = null
     private val _stats = MutableStateFlow(VideoStats())
     val stats: StateFlow<VideoStats> = _stats.asStateFlow()
 
     private val lock = Any()
     private val inputThreadLock = Any()
-    private val inputQueue = LinkedBlockingQueue<YoseiWire.DecodedVideoFrame>(INPUT_QUEUE_CAPACITY)
+    private val inputQueue = HevcInputQueue()
     private var inputThread: Thread? = null
     @Volatile private var inputRunning = false
 
@@ -51,6 +54,10 @@ class HevcVideoDecoder(
     private var codec: MediaCodec? = null
     private var outputThread: Thread? = null
     @Volatile private var running = false
+    @Volatile private var surfaceFrames: HevcSurfaceFrames? = null
+
+    /** Width and height for this exact SurfaceTexture timestamp, when available. */
+    internal fun surfaceStats(timestampNs: Long): VideoStats? = surfaceFrames?.lookup(timestampNs)
 
     private var cachedParamSetsAnnexB: ByteArray? = null
     private var lastQueuedCsdAnnexB: ByteArray? = null
@@ -59,11 +66,13 @@ class HevcVideoDecoder(
     private var awaitingKeyframe = true
     @Volatile private var codecFaulted = false
     private var consecutiveInputTimeouts = 0
+    private var inputWaitRecoveries = 0
 
     private var fpsWindowStartMs = System.currentTimeMillis()
     private var fpsFrames = 0
     private var fpsBytes = 0L
     private val totalFrames = AtomicLong(0L)
+    private val recoveryOutput = RecoveryOutput()
 
     fun attachSurface(newSurface: Surface?) {
         var askKeyframe = false
@@ -113,18 +122,13 @@ class HevcVideoDecoder(
      */
     fun onVideoFrame(frame: YoseiWire.DecodedVideoFrame) {
         ensureInputWorkerStarted()
-        if (frame.keyframe) {
-            // Fresh IDR supersedes any older queued frames waiting to enter MediaCodec.
-            inputQueue.clear()
-            inputQueue.offer(frame)
-            return
-        }
-        if (!inputQueue.offer(frame)) {
-            Log.w(TAG, "HEVC input queue saturated (${INPUT_QUEUE_CAPACITY} frames) -> dropping to next keyframe")
-            synchronized(lock) {
-                awaitingKeyframe = true
+        when (inputQueue.offer(frame)) {
+            HevcInputQueue.Admission.OVERFLOW -> {
+                Log.w(TAG, "HEVC input queue saturated (${HevcInputQueue.CAPACITY} frames) -> waiting for fresh keyframe")
+                onKeyframeNeeded?.invoke()
             }
-            onKeyframeNeeded?.invoke()
+            HevcInputQueue.Admission.RETRY -> onKeyframeNeeded?.invoke()
+            HevcInputQueue.Admission.ACCEPTED, HevcInputQueue.Admission.WAITING -> Unit
         }
     }
 
@@ -143,6 +147,9 @@ class HevcVideoDecoder(
                     }
                     if (!inputRunning || frame === POISON_FRAME) break
                     processVideoFrame(frame)
+                    // Finish only the unbroken prefix. Further P frames are already
+                    // blocked at admission until a replacement keyframe arrives.
+                    if (inputQueue.gapReached) synchronized(lock) { awaitingKeyframe = true }
                 }
             }, "YoseiHevcInput")
             thread.isDaemon = true
@@ -157,15 +164,19 @@ class HevcVideoDecoder(
             inputRunning = false
             t = inputThread
             inputThread = null
+            inputQueue.clear(if (t?.isAlive == true) POISON_FRAME else null)
         }
-        inputQueue.clear()
-        inputQueue.offer(POISON_FRAME)
         if (t != null && t !== Thread.currentThread()) {
             try {
                 t.join(300L)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
+        }
+        // A worker already processing a frame can exit without consuming the
+        // wake-up. Never let that sentinel terminate the next session's worker.
+        synchronized(inputThreadLock) {
+            if (inputThread == null && t?.isAlive != true) inputQueue.clear()
         }
     }
 
@@ -198,7 +209,7 @@ class HevcVideoDecoder(
             if (!configured) return
             if (awaitingKeyframe && !frame.keyframe) return
             val effectiveCsd = if (frame.keyframe) (frameCsdAnnexB ?: cachedParamSetsAnnexB) else null
-            var queued = enqueueFrameLocked(c, frame, effectiveCsd)
+            var queued = enqueueFrameLocked(c, frame, effectiveCsd, allowRetry = true)
             if (!queued && codecFaulted && s != null) {
                 val csd = effectiveCsd ?: cachedParamSetsAnnexB
                 if (csd != null) {
@@ -216,7 +227,7 @@ class HevcVideoDecoder(
             } else {
                 // Frame dropped (busy codec / oversized / error): wait for next clean keyframe to avoid corruption
                 awaitingKeyframe = true
-                requestKeyframe = true
+                requestKeyframe = inputQueue.inputFailed()
             }
         }
         if (requestKeyframe) {
@@ -227,7 +238,8 @@ class HevcVideoDecoder(
     private fun enqueueFrameLocked(
         c: MediaCodec,
         frame: YoseiWire.DecodedVideoFrame,
-        csd: ByteArray? = if (frame.keyframe) cachedParamSetsAnnexB else null
+        csd: ByteArray? = if (frame.keyframe) cachedParamSetsAnnexB else null,
+        allowRetry: Boolean = false
     ): Boolean {
         val hvcc = frame.hvccData
         val annexBLen = computeAnnexBLength(hvcc)
@@ -236,8 +248,16 @@ class HevcVideoDecoder(
         val totalLen = (csd?.size ?: 0) + annexBLen
 
         return try {
-            val inIdx = c.dequeueInputBuffer(10_000L)
+            var retried = false
+            val inIdx = acquireHevcInput(
+                retryAllowed = {
+                    retried = allowRetry && inputRunning && !codecFaulted && !inputQueue.freshKeyframeQueued
+                    retried
+                },
+                dequeue = { c.dequeueInputBuffer(it) }
+            )
             if (inIdx < 0) {
+                if (inputQueue.freshKeyframeQueued) return false
                 consecutiveInputTimeouts++
                 Log.w(TAG, "Video input buffer timeout #$consecutiveInputTimeouts (key=${frame.keyframe}, ${totalLen}B)")
                 if (consecutiveInputTimeouts >= MAX_CONSECUTIVE_INPUT_TIMEOUTS) {
@@ -245,6 +265,10 @@ class HevcVideoDecoder(
                     codecFaulted = true
                 }
                 return false
+            }
+            if (retried) {
+                inputWaitRecoveries++
+                if (inputWaitRecoveries % 60 == 1) Log.d(TAG, "HEVC input recovered on second wait count=$inputWaitRecoveries")
             }
             consecutiveInputTimeouts = 0
             val buf = c.getInputBuffer(inIdx) ?: return false
@@ -264,6 +288,7 @@ class HevcVideoDecoder(
             val written = writeHvccToAnnexBBuffer(hvcc, buf)
             val totalWritten = (csd?.size ?: 0) + written
             val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            if (frame.keyframe) recoveryOutput.submit(c, frame.ptsMicros, frame.udpRecoveredUs)
             c.queueInputBuffer(inIdx, 0, totalWritten, frame.ptsMicros, flags)
             recordFrameBytes(totalWritten)
             true
@@ -278,6 +303,7 @@ class HevcVideoDecoder(
     }
 
     fun release() {
+        stills.detach()
         stopInputWorker()
         synchronized(lock) {
             releaseCodecLocked()
@@ -286,6 +312,7 @@ class HevcVideoDecoder(
             lastQueuedCsdAnnexB = null
             pendingKeyframe = null
             totalFrames.set(0L)
+            inputWaitRecoveries = 0
         }
     }
 
@@ -335,6 +362,20 @@ class HevcVideoDecoder(
         }
     }
 
+    // Queried on IO, never by a Compose row. Do not advertise 4:4:4 on the
+    // strength of Main10 (a different HEVC profile and chroma subsampling).
+    internal val pictureSupport: ViewerPictureSupport by lazy {
+        runCatching {
+            val name = selectPreferredHevcDecoder().name ?: return@runCatching ViewerPictureSupport()
+            val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.first { it.name == name }
+            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            ViewerPictureSupport(
+                separate = caps.maxSupportedInstances >= 2,
+                main10 = caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
+            )
+        }.getOrDefault(ViewerPictureSupport())
+    }
+
     private fun createDecoderInstance(preferredName: String?): MediaCodec {
         if (preferredName != null) {
             try {
@@ -363,7 +404,7 @@ class HevcVideoDecoder(
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                         }
-                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        setInteger(MediaFormat.KEY_PRIORITY, if (renderFilter == null) 0 else 1)
                     }
                 }
 
@@ -431,30 +472,63 @@ class HevcVideoDecoder(
             try { createdCodec?.stop() } catch (_: Exception) {}
             try { createdCodec?.release() } catch (_: Exception) {}
             releaseCodecLocked()
+            onDecoderUnavailable?.invoke()
         }
     }
 
     private fun startOutputDrainLoop(c: MediaCodec) {
+        val frames = HevcSurfaceFrames()
+        surfaceFrames = frames
         val thread = Thread({
             val info = MediaCodec.BufferInfo()
+            // Look-ahead must not overwrite the first picture's timestamp or flags.
+            val nextInfo = MediaCodec.BufferInfo()
+            val nonPicture = MediaCodec.BUFFER_FLAG_CODEC_CONFIG or MediaCodec.BUFFER_FLAG_END_OF_STREAM
+            var catchUps = 0
             while (running) {
                 try {
                     val outIdx = c.dequeueOutputBuffer(info, 15_000L)
-                    when {
-                        outIdx >= 0 -> {
-                            c.releaseOutputBuffer(outIdx, true)
-                            val count = totalFrames.incrementAndGet()
-                            if (count == 1L) {
-                                Log.i(TAG, "HEVC first frame rendered to surface!")
+                    val status = if (outIdx >= 0) {
+                        // Both pictures have already been decoded. Skipping one display
+                        // submission here never removes an HEVC reference from the stream.
+                        val next = releaseHevcOutput(
+                            index = outIdx,
+                            backlogged = running && inputQueue.backlogged,
+                            poll = { c.dequeueOutputBuffer(nextInfo, 0L) },
+                            isPicture = { nextInfo.flags and nonPicture == 0 },
+                            release = { index, render ->
+                                val shown = if (index == outIdx) info else nextInfo
+                                val timing = if (shown.flags and nonPicture == 0) {
+                                    recoveryOutput.take(c, shown.presentationTimeUs)
+                                } else null
+                                // Auxiliary intermediate passes update only the codec reference chain.
+                                val picture = shown.size > 0 && shown.flags and nonPicture == 0
+                                val filter = renderFilter
+                                val display = render && (filter == null || picture && filter(shown.presentationTimeUs))
+                                c.releaseOutputBuffer(index, display)
+                                if (timing != null) Log.i(TAG, "Test30 $timing render=$render")
+                                if (display) {
+                                    if (picture) {
+                                        frames.submitted(shown.presentationTimeUs)
+                                    }
+                                } else if (!render && index == outIdx) {
+                                    catchUps++
+                                    if (catchUps % 60 == 1) Log.d(TAG, "HEVC display catch-up count=$catchUps")
+                                }
                             }
+                        )
+                        if (totalFrames.incrementAndGet() == 1L) {
+                            Log.i(TAG, "HEVC first frame rendered to surface!")
                         }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val fmt = c.outputFormat
-                            val (w, h) = extractDisplayDimensions(fmt)
-                            if (w > 0 && h > 0) {
-                                Log.i(TAG, "HEVC output format: ${w}x${h}")
-                                _stats.update { it.copy(width = w, height = h) }
-                            }
+                        next
+                    } else outIdx
+                    // The non-blocking poll can also consume a resolution change.
+                    if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val (w, h) = extractDisplayDimensions(c.outputFormat)
+                        frames.outputFormat(w, h)
+                        if (w > 0 && h > 0) {
+                            Log.i(TAG, "HEVC output format: ${w}x${h}")
+                            _stats.update { it.copy(width = w, height = h) }
                         }
                     }
                 } catch (e: IllegalStateException) {
@@ -479,6 +553,8 @@ class HevcVideoDecoder(
 
     private fun releaseCodecLocked() {
         running = false
+        recoveryOutput.clear()
+        surfaceFrames = null
         configured = false
         codecFaulted = false
         awaitingKeyframe = true
@@ -528,7 +604,6 @@ class HevcVideoDecoder(
 
     companion object {
         private const val TAG = "HevcVideoDecoder"
-        private const val INPUT_QUEUE_CAPACITY = 24
         private const val MAX_INPUT_BUFFER_BYTES = 2 * 1024 * 1024
         private const val MAX_CONSECUTIVE_INPUT_TIMEOUTS = 5
         private val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)

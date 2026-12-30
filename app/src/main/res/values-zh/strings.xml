@@ -1,0 +1,5 @@
+<resources>
+    <string name="session_channel">远程连接</string>
+    <string name="session_active">远程会话进行中</string>
+    <string name="session_return">点按返回远程会话</string>
+</resources>

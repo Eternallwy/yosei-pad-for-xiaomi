@@ -34,11 +34,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.yosei.pad.input.TouchInputController
 import app.yosei.pad.input.TouchMode
-import app.yosei.pad.media.VideoStats
 import app.yosei.pad.protocol.AgentSessionState
 import app.yosei.pad.protocol.AudioDestination
 import app.yosei.pad.protocol.MacAppItem
 import app.yosei.pad.protocol.QualityMode
+import app.yosei.pad.protocol.MacDesktopFeatures
 import app.yosei.pad.protocol.SessionState
 import app.yosei.pad.protocol.SystemEdgeState
 import kotlinx.coroutines.flow.StateFlow
@@ -51,9 +51,8 @@ import kotlinx.coroutines.flow.StateFlow
 @Composable
 fun KeysOnlyScreen(
     connected: SessionState.Connected,
+    desktopFeatures: MacDesktopFeatures,
     udpActive: Boolean,
-    logicalWidth: Int,
-    logicalHeight: Int,
     preferences: PadPreferences,
     macApps: List<MacAppItem>,
     edgeState: SystemEdgeState,
@@ -68,7 +67,6 @@ fun KeysOnlyScreen(
     onSendText: (String) -> Unit,
     onSendMedia: (String) -> Unit,
     onOpenSettings: (SettingsPage) -> Unit,
-    onSetScalePreset: (ScalePreset) -> Unit,
     onToggleEdge: (String) -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onSetQualityMode: (QualityMode) -> Unit,
@@ -195,10 +193,7 @@ fun KeysOnlyScreen(
             val micLevel by micLevelFlow.collectAsState()
             SessionPanelSheet(
                 connected = connected,
-                videoStats = VideoStats(),
-                udpActive = udpActive,
-                logicalWidth = logicalWidth,
-                logicalHeight = logicalHeight,
+                desktopFeatures = desktopFeatures,
                 preferences = preferences,
                 edgeState = edgeState,
                 audioDestination = audioDestination,
@@ -210,7 +205,6 @@ fun KeysOnlyScreen(
                 onOpenSettings = { onOpenSettings(SettingsPage.MAIN) },
                 onOpenGesturesGuide = { onOpenSettings(SettingsPage.GESTURES) },
                 onDisconnect = onDisconnect,
-                onSetScalePreset = onSetScalePreset,
                 onToggleEdge = onToggleEdge,
                 onSetTouchMode = onSetTouchMode,
                 onSetQualityMode = onSetQualityMode,

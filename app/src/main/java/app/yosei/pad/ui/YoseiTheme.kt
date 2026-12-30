@@ -16,6 +16,7 @@ import app.yosei.pad.input.PinchTarget
 import app.yosei.pad.input.TouchMode
 import app.yosei.pad.protocol.AudioDestination
 import app.yosei.pad.protocol.QualityMode
+import app.yosei.pad.protocol.PictureBook
 
 enum class YoseiThemeStyle(val labelZh: String, val labelEn: String) {
     BRONZE("青铜", "Bronze"),
@@ -142,9 +143,10 @@ data class PadPreferences(
     val connectOnLaunch: Boolean = false,
     val keepCellularReady: Boolean = false,
     // §5.3 & §8.3 Display Size
-    val scalePreset: ScalePreset = ScalePreset.DEFAULT,
+    val desktopSizes: DesktopSizes = DesktopSizes(),
     val refreshHz: Int = 60,
     val qualityMode: QualityMode = QualityMode.AUTOMATIC,
+    val pictureBook: PictureBook = PictureBook(),
     // §5.7 Screens (default: Beside Your Mac per §5.7)
     val besideMode: Boolean = true,
     // §8.4 Windows
@@ -260,3 +262,5 @@ fun YoseiAmbientBackdrop(modifier: Modifier = Modifier) {
         )
     }
 }
+
+internal val LocalInputHardware = androidx.compose.runtime.compositionLocalOf { app.yosei.pad.input.InputHardware() }

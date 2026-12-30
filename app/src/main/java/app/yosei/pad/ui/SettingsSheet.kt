@@ -1,6 +1,7 @@
 package app.yosei.pad.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -12,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,7 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,6 +63,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +82,10 @@ import app.yosei.pad.input.CustomKeyStore
 import app.yosei.pad.input.MacKeyMap
 import app.yosei.pad.input.PinchTarget
 import app.yosei.pad.input.TouchMode
+import app.yosei.pad.protocol.DisconnectLockPolicy
+import app.yosei.pad.protocol.LockDelay
+import app.yosei.pad.protocol.MacDesktopState
+import app.yosei.pad.protocol.PolicyResult
 import app.yosei.pad.protocol.MacTailnetInfo
 import app.yosei.pad.protocol.MacUnlockPhase
 import app.yosei.pad.protocol.MacUnlockSessionState
@@ -94,7 +103,9 @@ enum class SettingsPage {
     CONTROLLER,
     CUSTOM_KEYS,
     VPN,
+    VPN_CONNECTIONS,
     AUTO_UNLOCK,
+    DISCONNECT_LOCK,
     MOUSE_GUIDE,
     PRIVATE_CONNECTION,
     SCREENS_INFO
@@ -106,12 +117,16 @@ enum class SettingsPage {
  */
 @Composable
 fun SettingsSheet(
+    desktopState: MacDesktopState,
+    onApplyLockPolicy: (MacDesktopState, DisconnectLockPolicy) -> Unit,
     preferences: PadPreferences,
     pairedMacs: List<PairedMac>,
     customKeys: List<CustomKeyItem>,
     screenPxWidth: Int,
     screenPxHeight: Int,
     initialPage: SettingsPage = SettingsPage.MAIN,
+    initialMacKey: String? = null,
+    macApps: List<app.yosei.pad.protocol.MacAppItem> = emptyList(),
     backdrop: LiveBackdropSnapshot? = null,
     tailnetStatus: BuiltInTailnetStatus = BuiltInTailnetStatus(),
     tailnetProbes: Map<String, TailnetPeerProbe> = emptyMap(),
@@ -141,22 +156,26 @@ fun SettingsSheet(
     val palette = LocalYoseiPalette.current
     val isZh = preferences.language == AppLanguage.ZH
     var currentPage by remember { mutableStateOf(initialPage) }
+    var vpnKey by remember { mutableStateOf<String?>(null) }
+    var selectedMac by remember(initialMacKey) { mutableStateOf(initialMacKey) }
     var searchQuery by remember { mutableStateOf("") }
-    val scrollState = rememberScrollState()
+    val mainScroll = key(searchQuery) { rememberScrollState() }
 
-    BackHandler {
-        if (currentPage != SettingsPage.MAIN) {
+    fun back() {
+        if (vpnKey != null) {
+            vpnKey = null
+        } else if (currentPage != SettingsPage.MAIN) {
             currentPage = SettingsPage.MAIN
         } else {
             onDismiss()
         }
     }
 
-    val (logicalW, logicalH) = PadUiLogic.computeLogicalDisplaySize(
-        pxWidth = screenPxWidth,
-        pxHeight = screenPxHeight,
-        scaleFactor = preferences.scalePreset.scale
-    )
+    BackHandler { back() }
+
+    val grid = LocalDesktops.current?.grid ?: remember(screenPxWidth, screenPxHeight, preferences.refreshHz) {
+        DesktopGrid.forWindow(screenPxWidth, screenPxHeight, preferences.refreshHz)
+    }
 
     // Full-screen in-window Liquid Glass overlay (no opaque Dialog scrim!)
     Box(
@@ -188,226 +207,251 @@ fun SettingsSheet(
                     onClick = {}
                 )
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                // Scrollable body underneath the floating Liquid Glass header
-                val topPad = if (currentPage == SettingsPage.MAIN) 124.dp else 72.dp
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(scrollState)
-                        .padding(start = 20.dp, end = 20.dp, top = topPad, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)
-                ) {
-                    when (currentPage) {
-                        SettingsPage.MAIN -> SettingsMainContent(
-                            q = searchQuery.trim().lowercase(),
-                            preferences = preferences,
-                            pairedMacs = pairedMacs,
-                            customKeysCount = customKeys.size,
-                            logicalW = logicalW,
-                            logicalH = logicalH,
-                            isZh = isZh,
-                            tailnetStatus = tailnetStatus,
-                            unlockState = unlockState,
-                            isSessionConnected = isSessionConnected,
-                            onPreferencesChange = onPreferencesChange,
-                            onClearPreviews = onClearPreviews,
-                            onSendDiagnosticReport = onSendDiagnosticReport,
-                            onOpenExternalUrl = onOpenExternalUrl,
-                            onNavigate = { currentPage = it }
-                        )
-                        SettingsPage.GESTURES -> GesturesGuidePage(isZh)
-                        SettingsPage.AGENTS -> AgentsGuidePage(isZh)
-                        SettingsPage.CONTROLLER -> ControllerSettingsPage(
-                            preferences = preferences,
-                            isZh = isZh,
-                            onPreferencesChange = onPreferencesChange,
-                            onTrySandbox = {
-                                onDismiss()
-                                onTryControllerSandbox()
-                            }
-                        )
-                        SettingsPage.CUSTOM_KEYS -> CustomKeysPage(
-                            customKeys = customKeys,
-                            isZh = isZh,
-                            onAdd = onAddCustomKey,
-                            onRemove = onRemoveCustomKey
-                        )
-                        SettingsPage.VPN -> BuiltInTailnetPage(
-                            isZh = isZh,
-                            status = tailnetStatus,
-                            probes = tailnetProbes,
-                            macTailnetInfo = macTailnetInfo,
-                            isSessionConnected = isSessionConnected,
-                            onStartSignIn = onTailnetStartSignIn,
-                            onOpenAuthUrl = onTailnetOpenAuthUrl,
-                            onSignOut = onTailnetSignOut,
-                            onRefresh = onTailnetRefresh,
-                            onConnectPeer = onTailnetConnectPeer,
-                            onMacBuiltInSignIn = onMacBuiltInSignIn
-                        )
-                        SettingsPage.AUTO_UNLOCK -> AutoUnlockSettingsPage(
-                            preferences = preferences,
-                            unlockState = unlockState,
-                            connectedMacName = connectedMacName,
-                            isSessionConnected = isSessionConnected,
-                            isZh = isZh,
-                            onPreferencesChange = onPreferencesChange,
-                            onSetupMacUnlock = onSetupMacUnlock,
-                            onSetMacUnlockAway = onSetMacUnlockAway,
-                            onForgetMacUnlock = onForgetMacUnlock,
-                            onTriggerManualUnlock = onTriggerManualUnlock
-                        )
-                        SettingsPage.MOUSE_GUIDE -> BluetoothMouseGuidePage(isZh)
-                        SettingsPage.PRIVATE_CONNECTION -> PrivateConnectionInfoPage(isZh)
-                        SettingsPage.SCREENS_INFO -> ScreensLearnMorePage(isZh)
-                    }
-                    Spacer(Modifier.height(12.dp))
+            val macKey = selectedMac?.takeIf { key -> pairedMacs.any { it.keyBase64 == key } }
+            val privateKey = vpnKey?.takeIf { key -> pairedMacs.any { it.keyBase64 == key } }
+            MenuPages(Triple(currentPage, macKey, privateKey), { (page, key, vpn) ->
+                if (key != null || vpn != null) 2 else if (page == SettingsPage.MAIN) 0 else 1
+            }) { (page, hostKey, editingKey) ->
+                val scrollState = if (page == SettingsPage.MAIN) mainScroll else rememberScrollState()
+                val selected = pairedMacs.firstOrNull { it.keyBase64 == hostKey }
+                if (selected != null) {
+                    MacPreferencesPage(selected, preferences, grid, backdrop, onPreferencesChange,
+                        onBack = { selectedMac = null }, onDone = onDismiss)
+                    return@MenuPages
                 }
-
-                // Floating Liquid Glass Header + Search Bar with smooth scroll fade
-                val scrolled by remember { derivedStateOf { scrollState.value > 12 } }
-                val headerBase = if (palette.isDark) Color(0xFF232329) else Color(0xFFECEEF2)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = if (scrolled) {
-                                    listOf(
-                                        headerBase.copy(alpha = 0.96f),
-                                        headerBase.copy(alpha = 0.88f),
-                                        Color.Transparent
-                                    )
-                                } else {
-                                    listOf(
-                                        (if (palette.isDark) Color(0xFF1E1E24) else Color.White).copy(alpha = 0.24f),
-                                        Color.Transparent
-                                    )
-                                }
-                            )
-                        )
-                        .padding(bottom = 10.dp)
-                ) {
-                    Row(
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Keep scrolling controls below the header, including with larger text or a search filter.
+                    val scrolled by remember(scrollState) { derivedStateOf { scrollState.value > 12 } }
+                    val headerBase = if (palette.isDark) Color(0xFF232329) else Color(0xFFECEEF2)
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (currentPage != SettingsPage.MAIN) {
-                            LiquidGlassSurface(
-                                isCircle = true,
-                                backdrop = backdrop,
-                                blurRadius = 10.dp,
-                                tintAlpha = if (palette.isDark) 0.28f else 0.34f,
-                                shadowElevation = 12.dp,
-                                highlightAlpha = 0.85f,
-                                onClick = { currentPage = SettingsPage.MAIN },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        } else {
-                            Spacer(Modifier.width(60.dp))
-                        }
-
-                        Text(
-                            text = when (currentPage) {
-                                SettingsPage.MAIN -> if (isZh) "设置" else "Settings"
-                                SettingsPage.GESTURES -> if (isZh) "手势与快捷键" else "Gestures & Shortcuts"
-                                SettingsPage.AGENTS -> if (isZh) "智能体" else "Agents"
-                                SettingsPage.CONTROLLER -> if (isZh) "游戏控制器" else "Game Controller"
-                                SettingsPage.CUSTOM_KEYS -> if (isZh) "自定按键" else "Custom Keys"
-                                SettingsPage.VPN -> if (isZh) "内置 Tailscale" else "Built-in Tailscale"
-                                SettingsPage.AUTO_UNLOCK -> if (isZh) "锁屏自动解锁" else "Auto-Unlock Mac"
-                                SettingsPage.MOUSE_GUIDE -> if (isZh) "设置蓝牙鼠标" else "Bluetooth Mouse Setup"
-                                SettingsPage.PRIVATE_CONNECTION -> if (isZh) "关于私密连接" else "About Private Connections"
-                                SettingsPage.SCREENS_INFO -> if (isZh) "屏幕模式说明" else "About Screen Modes"
-                            },
-                            color = palette.textPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.weight(1f)
-                        )
-
-                        // Independent refracting Liquid Glass "完成" capsule
-                        LiquidGlassSurface(
-                            cornerRadius = 19.dp,
-                            backdrop = backdrop,
-                            blurRadius = 10.dp,
-                            tintAlpha = if (palette.isDark) 0.28f else 0.32f,
-                            refractionPx = 14f,
-                            dispersionPx = 0.30f,
-                            shadowElevation = 14.dp,
-                            highlightAlpha = 0.85f,
-                            onClick = onDismiss,
-                            modifier = Modifier.height(36.dp)
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .padding(horizontal = 16.dp)
-                            ) {
-                                Text(
-                                    text = if (isZh) "完成" else "Done",
-                                    color = palette.textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-
-                    // Recessed Frosted Glass Search Pill (§8)
-                    if (currentPage == SettingsPage.MAIN) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp)
-                                .height(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (palette.isDark) Color.White.copy(alpha = 0.11f)
-                                    else Color.Black.copy(alpha = 0.068f)
-                                )
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = YoseiIcons.SpotlightSearch,
-                                    contentDescription = null,
-                                    tint = palette.textPrimary.copy(alpha = 0.52f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Box(modifier = Modifier.weight(1f)) {
-                                    if (searchQuery.isEmpty()) {
-                                        Text(
-                                            text = if (isZh) "搜索" else "Search",
-                                            color = palette.textPrimary.copy(alpha = 0.48f),
-                                            fontSize = 14.sp
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = if (scrolled) {
+                                        listOf(
+                                            headerBase.copy(alpha = 0.96f),
+                                            headerBase.copy(alpha = 0.88f),
+                                            Color.Transparent
+                                        )
+                                    } else {
+                                        listOf(
+                                            (if (palette.isDark) Color(0xFF1E1E24) else Color.White).copy(alpha = 0.24f),
+                                            Color.Transparent
                                         )
                                     }
-                                    BasicTextField(
-                                        value = searchQuery,
-                                        onValueChange = { searchQuery = it },
-                                        singleLine = true,
-                                        textStyle = TextStyle(color = palette.textPrimary, fontSize = 14.sp),
-                                        cursorBrush = SolidColor(palette.accent),
-                                        modifier = Modifier.fillMaxWidth()
+                                )
+                            )
+                            .padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (page != SettingsPage.MAIN) {
+                                LiquidGlassSurface(
+                                    isCircle = true,
+                                    backdrop = backdrop,
+                                    blurRadius = 10.dp,
+                                    tintAlpha = if (palette.isDark) 0.28f else 0.34f,
+                                    shadowElevation = 12.dp,
+                                    highlightAlpha = 0.85f,
+                                    onClick = { back() },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else {
+                                Spacer(Modifier.width(60.dp))
+                            }
+
+                            Text(
+                                text = when (page) {
+                                    SettingsPage.MAIN -> if (isZh) "设置" else "Settings"
+                                    SettingsPage.GESTURES -> if (isZh) "手势与快捷键" else "Gestures & Shortcuts"
+                                    SettingsPage.AGENTS -> if (isZh) "智能体" else "Agents"
+                                    SettingsPage.CONTROLLER -> if (isZh) "游戏控制器" else "Game Controller"
+                                    SettingsPage.CUSTOM_KEYS -> if (isZh) "自定按键" else "Custom Keys"
+                                    SettingsPage.VPN_CONNECTIONS -> if (editingKey != null) {
+                                        if (isZh) "使用我的 VPN" else "Use My VPN"
+                                    } else if (isZh) "VPN 连接" else "VPN Connections"
+                                    SettingsPage.VPN -> if (isZh) "内置 Tailscale" else "Built-in Tailscale"
+                                    SettingsPage.DISCONNECT_LOCK -> if (isZh) "断开连接后锁定" else "Lock After Disconnecting"
+                                    SettingsPage.AUTO_UNLOCK -> if (isZh) "锁屏自动解锁" else "Auto-Unlock Mac"
+                                    SettingsPage.MOUSE_GUIDE -> if (isZh) "设置蓝牙鼠标" else "Bluetooth Mouse Setup"
+                                    SettingsPage.PRIVATE_CONNECTION -> if (isZh) "关于私密连接" else "About Private Connections"
+                                    SettingsPage.SCREENS_INFO -> if (isZh) "屏幕模式说明" else "About Screen Modes"
+                                },
+                                color = palette.textPrimary,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            // Independent refracting Liquid Glass "完成" capsule
+                            LiquidGlassSurface(
+                                cornerRadius = 19.dp,
+                                backdrop = backdrop,
+                                blurRadius = 10.dp,
+                                tintAlpha = if (palette.isDark) 0.28f else 0.32f,
+                                refractionPx = 14f,
+                                dispersionPx = 0.30f,
+                                shadowElevation = 14.dp,
+                                highlightAlpha = 0.85f,
+                                onClick = onDismiss,
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .padding(horizontal = 16.dp)
+                                ) {
+                                    Text(
+                                        text = if (isZh) "完成" else "Done",
+                                        color = palette.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
                                 }
                             }
                         }
+
+                        // Recessed Frosted Glass Search Pill (§8)
+                        if (page == SettingsPage.MAIN) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (palette.isDark) Color.White.copy(alpha = 0.11f)
+                                        else Color.Black.copy(alpha = 0.068f)
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = YoseiIcons.SpotlightSearch,
+                                        contentDescription = null,
+                                        tint = palette.textPrimary.copy(alpha = 0.52f),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (searchQuery.isEmpty()) {
+                                            Text(
+                                                text = if (isZh) "搜索" else "Search",
+                                                color = palette.textPrimary.copy(alpha = 0.48f),
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = searchQuery,
+                                            onValueChange = { searchQuery = it },
+                                            singleLine = true,
+                                            textStyle = TextStyle(color = palette.textPrimary, fontSize = 14.sp),
+                                            cursorBrush = SolidColor(palette.accent),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth().weight(1f)
+                            .verticalScroll(scrollState)
+                            .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        when (page) {
+                            SettingsPage.MAIN -> SettingsMainContent(
+                                q = searchQuery.trim().lowercase(),
+                                desktopState = desktopState,
+                                preferences = preferences,
+                                pairedMacs = pairedMacs,
+                                onMac = { selectedMac = it.keyBase64 },
+                                customKeysCount = customKeys.size,
+                                grid = grid,
+                                isZh = isZh,
+                                tailnetStatus = tailnetStatus,
+                                unlockState = unlockState,
+                                isSessionConnected = isSessionConnected,
+                                onPreferencesChange = onPreferencesChange,
+                                onClearPreviews = onClearPreviews,
+                                onSendDiagnosticReport = onSendDiagnosticReport,
+                                onOpenExternalUrl = onOpenExternalUrl,
+                                onNavigate = { currentPage = it }
+                            )
+                            SettingsPage.GESTURES -> GesturesGuidePage(isZh, preferences)
+                            SettingsPage.AGENTS -> AgentsGuidePage(isZh)
+                            SettingsPage.CONTROLLER -> ControllerSettingsPage(
+                                preferences = preferences,
+                                isZh = isZh,
+                                onPreferencesChange = onPreferencesChange,
+                                onTrySandbox = {
+                                    onDismiss()
+                                    onTryControllerSandbox()
+                                }
+                            )
+                            SettingsPage.CUSTOM_KEYS -> CustomKeysPage(
+                                macApps = macApps,
+                                customKeys = customKeys,
+                                isZh = isZh,
+                                onAdd = onAddCustomKey,
+                                onRemove = onRemoveCustomKey
+                            )
+                            SettingsPage.VPN_CONNECTIONS -> {
+                                val editing = pairedMacs.singleOrNull { it.keyBase64 == editingKey }
+                                if (editing == null) PrivateVpnList(pairedMacs, isZh) { vpnKey = it }
+                                else PrivateVpnEditor(editing, isZh, { vpnKey = null }, inline = true)
+                            }
+                            SettingsPage.VPN -> BuiltInTailnetPage(
+                                isZh = isZh,
+                                status = tailnetStatus,
+                                probes = tailnetProbes,
+                                macTailnetInfo = macTailnetInfo,
+                                isSessionConnected = isSessionConnected,
+                                onStartSignIn = onTailnetStartSignIn,
+                                onOpenAuthUrl = onTailnetOpenAuthUrl,
+                                onSignOut = onTailnetSignOut,
+                                onRefresh = onTailnetRefresh,
+                                onConnectPeer = onTailnetConnectPeer,
+                                onMacBuiltInSignIn = onMacBuiltInSignIn
+                            )
+                            SettingsPage.DISCONNECT_LOCK -> DisconnectLockSettings(
+                                desktopState, connectedMacName, isZh, onApplyLockPolicy
+                            )
+                            SettingsPage.AUTO_UNLOCK -> AutoUnlockSettingsPage(
+                                preferences = preferences,
+                                unlockState = unlockState,
+                                connectedMacName = connectedMacName,
+                                isSessionConnected = isSessionConnected,
+                                isZh = isZh,
+                                onPreferencesChange = onPreferencesChange,
+                                onSetupMacUnlock = onSetupMacUnlock,
+                                onSetMacUnlockAway = onSetMacUnlockAway,
+                                onForgetMacUnlock = onForgetMacUnlock,
+                                onTriggerManualUnlock = onTriggerManualUnlock
+                            )
+                            SettingsPage.MOUSE_GUIDE -> BluetoothMouseGuidePage(isZh)
+                            SettingsPage.PRIVATE_CONNECTION -> PrivateConnectionInfoPage(isZh)
+                            SettingsPage.SCREENS_INFO -> ScreensLearnMorePage(isZh)
+                        }
+                        Spacer(Modifier.height(12.dp))
                     }
                 }
             }
@@ -417,12 +461,13 @@ fun SettingsSheet(
 
 @Composable
 private fun SettingsMainContent(
+    desktopState: MacDesktopState,
     q: String,
     preferences: PadPreferences,
     pairedMacs: List<PairedMac>,
+    onMac: (PairedMac) -> Unit,
     customKeysCount: Int,
-    logicalW: Int,
-    logicalH: Int,
+    grid: DesktopGrid,
     isZh: Boolean,
     tailnetStatus: BuiltInTailnetStatus,
     unlockState: MacUnlockSessionState,
@@ -437,7 +482,7 @@ private fun SettingsMainContent(
     fun matches(vararg keys: String): Boolean = q.isEmpty() || keys.any { it.lowercase().contains(q) }
 
     // §8.1 Mac
-    if (matches("mac", "配对", "加密", "paired")) {
+    if (matches("mac", "配对", "加密", "paired", "电量", "合盖", "唤醒", "battery", "lid", "power", "画质", "比特率", "帧速率", "分辨率", "颜色", "picture", "quality", "bit rate")) {
         SettingsGroup(
             header = "Mac",
             footer = if (isZh) "与这些 Mac 的连接均经过端对端加密（Noise XX + CPace255）。" else "Connections to these Macs are end-to-end encrypted."
@@ -450,14 +495,27 @@ private fun SettingsMainContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clickable { onMac(pm) }
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(pm.name, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                             Text(if (isZh) "通过代码配对 · ${pm.host}" else "Paired via code · ${pm.host}", color = palette.textSecondary, fontSize = 12.sp)
+                            if (isSessionConnected && pm.keyBase64 == desktopState.pictureKey) {
+                                val power = desktopState.power
+                                val summary = power.summary(isZh)
+                                if (summary.isNotBlank()) Text(summary, color = palette.textSecondary, fontSize = 12.sp)
+                                power.warning(isZh)?.let { Text(it, color = palette.warning, fontSize = 12.sp) }
+                            }
                         }
-                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                        Text(if (pm.keyBase64 == desktopState.pictureKey) {
+                            if (isZh) "已连接" else "Connected"
+                        } else grid.resolve(preferences.desktopSizes.read(pm.keyBase64)).sizeText, fontSize = 13.sp,
+                            color = palette.textSecondary, modifier = Modifier.padding(start = 8.dp))
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = palette.textSecondary,
+                            modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -465,7 +523,7 @@ private fun SettingsMainContent(
     }
 
     // §8.2 连接
-    if (matches("连接", "启动", "蜂窝", "udp", "connection", "vpn", "锁屏", "自动解锁", "密码", "unlock", "password")) {
+    if (matches("连接", "启动", "蜂窝", "udp", "connection", "vpn", "锁屏", "自动解锁", "密码", "unlock", "password", "断开连接后锁定", "lock after disconnecting")) {
         SettingsGroup(
             header = if (isZh) "连接" else "Connection",
             footer = if (isZh) "App 启动时打开你上次使用的 Mac。启用 UDP 7703 可获得最低延迟传输，不可达时自动回退 TCP。" else "Open your last Mac on launch. UDP 7703 provides lowest latency with automatic TCP fallback."
@@ -486,6 +544,11 @@ private fun SettingsMainContent(
                 title = if (isZh) "UDP 7703 加密加速" else "UDP 7703 Low-Latency",
                 checked = preferences.udpEnabled,
                 onCheckedChange = { onPreferencesChange(preferences.copy(udpEnabled = it)) }
+            )
+            SettingsDivider()
+            SettingsNavRow(
+                title = if (isZh) "VPN 连接" else "VPN Connections", trailing = "",
+                onClick = { onNavigate(SettingsPage.VPN_CONNECTIONS) }
             )
             SettingsDivider()
             val tsBadge = when (tailnetStatus.state) {
@@ -516,6 +579,19 @@ private fun SettingsMainContent(
                 trailing = unlockBadge,
                 onClick = { onNavigate(SettingsPage.AUTO_UNLOCK) }
             )
+            val policy = desktopState.policy
+            if (isSessionConnected && policy != null) {
+                SettingsDivider()
+                SettingsNavRow(
+                    title = if (isZh) "断开连接后锁定" else "Lock After Disconnecting",
+                    trailing = when {
+                        desktopState.result == PolicyResult.WAITING -> if (isZh) "等待确认…" else "Pending…"
+                        policy.near == policy.away -> policy.near.label(isZh)
+                        else -> if (isZh) "自定" else "Custom"
+                    },
+                    onClick = { onNavigate(SettingsPage.DISCONNECT_LOCK) }
+                )
+            }
             SettingsDivider()
             SettingsNavRow(
                 title = if (isZh) "关于私密连接…" else "About Private Connections…",
@@ -526,10 +602,11 @@ private fun SettingsMainContent(
     }
 
     // §8.5 预览与会话保持
-    if (matches("预览", "保留会话", "25", "preview", "keep session")) {
+    if (matches("预览", "壁纸", "保留会话", "25", "preview", "wallpaper", "keep session")) {
         SettingsGroup(
             header = null,
-            footer = if (isZh) "在「电脑」屏幕上按你离开时的样子显示每台 Mac。离开 $APP_TITLE 后，会话会等待最多 ${preferences.keepSessionSeconds} 秒让你回来；智能体在 Mac 上工作时会话会保持。" else "Shows each Mac's last screen on Computers. Sessions stay alive for up to ${preferences.keepSessionSeconds}s in background, or indefinitely while an Agent works."
+            footer = if (isZh) "关闭预览会清除平板上的预览图和壁纸。短暂切到后台时，会话保留最多 ${preferences.keepSessionSeconds} 秒。有智能体工作时会继续等待。点「断开连接」会直接结束会话。"
+                else "Turning off previews clears cached screens and wallpapers. The session waits up to ${preferences.keepSessionSeconds}s in the background, longer while an agent works. Disconnect ends the session immediately."
         ) {
             SettingsToggleRow(
                 title = if (isZh) "显示 Mac 预览" else "Show Mac Preview",
@@ -549,38 +626,7 @@ private fun SettingsMainContent(
 
     // §8.3 显示大小
     if (matches("显示大小", "分辨率", "缩放", "刷新率", "display", "scale", "120")) {
-        SettingsGroup(
-            header = if (isZh) "显示大小" else "Display Size",
-            footer = if (isZh) "「较大文字」会将 Mac 显示得更大。「更多空间」会以较小尺寸显示更多内容。Mac 桌面会采用此屏幕的大小，并在你转动设备时重新排列。" else "Mac desktop adopts this screen's shape and rearranges when you rotate."
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                DisplaySizeThreeThumbnails(
-                    selected = preferences.scalePreset,
-                    isZh = isZh,
-                    onSelect = { onPreferencesChange(preferences.copy(scalePreset = it)) }
-                )
-                Text(
-                    text = if (isZh) "看起来像 $logicalW × $logicalH  ·  ${preferences.refreshHz} Hz" else "Looks like $logicalW × $logicalH · ${preferences.refreshHz} Hz",
-                    color = palette.textSecondary,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(60, 120).forEach { hz ->
-                        BronzeSegmentChip(
-                            text = "$hz Hz",
-                            selected = preferences.refreshHz == hz,
-                            onClick = { onPreferencesChange(preferences.copy(refreshHz = hz)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
+        DesktopSizeSettings(null, preferences, grid, onPreferencesChange)
     }
 
     // §8.4 窗口
@@ -604,10 +650,10 @@ private fun SettingsMainContent(
     }
 
     // §8.6 触摸 & 触摸并按住
-    if (matches("触摸", "直接", "触控板", "按住", "右键", "拖移", "touch", "trackpad", "hold")) {
+    if (matches("触摸", "直接", "触控板", "按住", "跟踪速度", "滚动速度", "自然滚动", "scroll", "右键", "拖移", "touch", "trackpad", "hold")) {
         SettingsGroup(
             header = if (isZh) "触摸" else "Touch",
-            footer = if (isZh) "按住直到指针抬起，然后松开即可打开该项的菜单（右键点按）。改为移动则可拖移。要拖得更远，请再加一根手指并用它继续拖动（接力拖拽）。" else "Hold until the pointer lifts, then release to right-click, or move to drag. Add a second finger to hand-off drag further."
+            footer = touchHelp(preferences.touchMode).hint(isZh)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -634,12 +680,16 @@ private fun SettingsMainContent(
                 onCheckedChange = { onPreferencesChange(preferences.copy(directTouchWhenMouseConnected = it)) }
             )
             SettingsDivider()
-            SettingsToggleRow(
-                title = if (isZh) "按住为辅助点按" else "Hold for Secondary Click",
-                checked = preferences.holdForSecondaryClick,
-                onCheckedChange = { onPreferencesChange(preferences.copy(holdForSecondaryClick = it)) }
-            )
-            SettingsDivider()
+            AnimatedVisibility(preferences.touchMode != TouchMode.DIRECT) {
+                Column(Modifier.menuInput(preferences.touchMode != TouchMode.DIRECT)) {
+                    SettingsToggleRow(
+                        title = if (isZh) "按住为辅助点按" else "Hold for Secondary Click",
+                        checked = preferences.holdForSecondaryClick,
+                        onCheckedChange = { onPreferencesChange(preferences.copy(holdForSecondaryClick = it)) }
+                    )
+                    SettingsDivider()
+                }
+            }
             SettingsNavRow(
                 title = if (isZh) "设置蓝牙鼠标" else "Set Up Bluetooth Mouse",
                 trailing = "",
@@ -649,8 +699,12 @@ private fun SettingsMainContent(
     }
 
     // §8.7 触控板参数
-    if (matches("触控板", "跟踪速度", "滚动速度", "自然滚动", "trackpad", "scroll")) {
-        SettingsGroup(header = if (isZh) "触控板" else "Trackpad") {
+    AnimatedVisibility(preferences.touchMode != TouchMode.DIRECT &&
+        matches("触控板", "跟踪速度", "滚动速度", "自然滚动", "trackpad", "scroll"),
+        modifier = Modifier.menuInput(preferences.touchMode != TouchMode.DIRECT)) {
+        SettingsGroup(header = if (isZh) "触控板" else "Trackpad",
+            footer = if (isZh) "按住后移动可拖移。打开「按住为辅助点按」，按住后直接松开可右键点按。"
+                else "Hold and move to drag. With Hold for Secondary Click enabled, release without moving to right-click.") {
             SettingsSliderRow(
                 title = if (isZh) "跟踪速度" else "Tracking Speed",
                 value = preferences.trackpadSpeed,
@@ -675,7 +729,7 @@ private fun SettingsMainContent(
     if (matches("捏合", "缩放", "pinch", "zoom")) {
         SettingsGroup(
             header = if (isZh) "捏合" else "Pinch",
-            footer = if (isZh) "两根手指可在 App 中缩放和旋转，就像在 Mac 触控板上一样。用三根手指轻点两下可缩放画面。" else "Pinch zooms in Mac Apps or zooms the stream viewport. 3-finger double-tap always toggles viewport zoom."
+            footer = touchHelp(preferences.touchMode).pinch(isZh, preferences.pinchTarget)
         ) {
             Row(
                 modifier = Modifier
@@ -705,8 +759,13 @@ private fun SettingsMainContent(
     if (matches("键盘", "esc", "控制条", "音量", "siri", "app 按键", "自定按键", "keyboard", "custom")) {
         SettingsGroup(
             header = if (isZh) "键盘与控制条" else "Keyboard & Control Strip",
-            footer = if (isZh) "要为前台 App 添加快捷键，请触摸并按住键盘行中的 App 按键。自定义快捷键会出现在快捷键列表与按键行末尾。" else "Touch and hold an App Key to record a shortcut for the frontmost Mac app."
+            footer = if (isZh) "实体键盘接入后不再自动弹出软键盘，仍可点工具栏的键盘按钮打开。按住 App 按键可为前台 App 设置快捷键。"
+                else "With a hardware keyboard, tap the toolbar keyboard button to open the soft keyboard manually. Hold an app key to add a shortcut for the frontmost app."
         ) {
+            SettingsRowText(if (isZh) "实体键盘" else "Hardware Keyboard",
+                if (LocalInputHardware.current.keyboard) { if (isZh) "已连接" else "Connected" }
+                else if (isZh) "未检测到" else "Not Detected")
+            SettingsDivider()
             SettingsToggleRow(
                 title = if (isZh) "文本栏时显示键盘" else "Show on Text Fields",
                 checked = preferences.showKeyboardOnTextField,
@@ -743,7 +802,8 @@ private fun SettingsMainContent(
     if (matches("剪贴板", "粘贴", "图片", "clipboard", "paste", "image")) {
         SettingsGroup(
             header = if (isZh) "剪贴板" else "Clipboard",
-            footer = if (isZh) "支持在 Mac 与平板间双向同步文字与图片。切回 $APP_TITLE 时会自动把平板刚拷贝的文字或图片同步到 Mac；也可随时轻点顶部粘贴按钮或按 ⌘V。" else "Syncs text and images bidirectionally between Mac and tablet. Returning to $APP_TITLE automatically pushes newly copied tablet text or images to Mac, or tap Paste / ⌘V anytime."
+            footer = if (isZh) "开启自动发送后，Yosei-Mi 在前台可读取剪贴板时会同步新拷贝的文字或图片。点「粘贴」或按 ⌘V 会主动读取并粘贴一项内容。拖放支持一段文字、一个链接或一张图片。"
+                else "Auto-send syncs new text or images when Android allows foreground clipboard access. Paste or ⌘V explicitly reads one item. Drag one text selection, link or image to the Mac."
         ) {
             SettingsToggleRow(
                 title = if (isZh) "双向剪贴板同步（文字与图片）" else "Shared Clipboard (Text & Images)",
@@ -940,25 +1000,42 @@ private fun SettingsMainContent(
  * §6 Complete Gestures & Shortcuts guide matching plate 06-gestures.png
  */
 @Composable
-private fun GesturesGuidePage(isZh: Boolean) {
+private fun GesturesGuidePage(isZh: Boolean, preferences: PadPreferences) {
+    val help = touchHelp(preferences.touchMode)
+    val direct = help != TouchHelp.TRACKPAD
+    val native = help == TouchHelp.NATIVE
+    fun t(c: String, e: String) = if (isZh) c else e
     val palette = LocalYoseiPalette.current
     SettingsGroup(
         header = if (isZh) "触摸" else "Touch",
-        footer = if (isZh) "要让触摸并按住仅用于拖动，请在「设置」›「触摸」中关闭「按住为辅助点按」。" else "Turn off Hold for Secondary Click in Touch settings to use hold exclusively for dragging."
+        footer = help.hint(isZh)
     ) {
-        val touchItems = listOf(
-            Triple(1, if (isZh) "用一根手指滑动" else "Slide with one finger", if (isZh) "移动指针" else "Move pointer"),
-            Triple(1, if (isZh) "轻点" else "Tap", if (isZh) "在指针处点按" else "Click at pointer"),
-            Triple(1, if (isZh) "轻点两下" else "Double-tap", if (isZh) "在指针处连按" else "Double-click"),
-            Triple(1, if (isZh) "按住，然后移动" else "Hold, then move", if (isZh) "选择文本或移动项目" else "Select text or drag"),
-            Triple(1, if (isZh) "按住，然后松开" else "Hold, then lift", if (isZh) "在指针处右键点按" else "Right-click at pointer"),
-            Triple(2, if (isZh) "双指轻点" else "Two-finger tap", if (isZh) "右键点按" else "Right-click"),
-            Triple(3, if (isZh) "三指轻点" else "Three-finger tap", if (isZh) "中键点按" else "Middle-click"),
-            Triple(3, if (isZh) "三指轻点两下" else "Three-finger double-tap", if (isZh) "缩放画面，再按一次返回" else "Zoom view / reset"),
-            Triple(2, if (isZh) "双指拖移" else "Two-finger drag", if (isZh) "滚动" else "Scroll"),
-            Triple(2, if (isZh) "捏合" else "Pinch", if (isZh) "在 Mac App 中缩放" else "Zoom in Mac App"),
-            Triple(4, if (isZh) "四指轻点" else "Four-finger tap", if (isZh) "显示或隐藏控制" else "Show/Hide controls")
-        )
+        val touchItems = buildList {
+            if (direct) {
+                add(Triple(1, t("轻点", "Tap"), t("点按手指所指的位置", "Click under your finger")))
+                if (native) add(Triple(1, t("单指轻扫", "Swipe"), t("滚动", "Scroll")))
+                if (help == TouchHelp.FALLBACK) add(Triple(2, t("双指拖移", "Two-finger drag"), t("滚动", "Scroll")))
+                add(Triple(1, t("按住，然后移动", "Hold, then move"), t("选择文本或移动项目", "Select text or drag")))
+            } else {
+                add(Triple(1, t("单指滑动", "Slide with one finger"), t("移动指针", "Move pointer")))
+                add(Triple(1, t("轻点", "Tap"), t("在指针处点按", "Click at pointer")))
+                add(Triple(2, t("双指拖移", "Two-finger drag"), t("滚动", "Scroll")))
+                add(Triple(1, t("按住，然后移动", "Hold, then move"), t("选择文本或移动项目", "Select text or drag")))
+            }
+            add(Triple(1, t("轻点两下", "Double-tap"), t("连按", "Double-click")))
+            if (native) {
+                add(Triple(2, t("捏合", "Pinch"), t("由 Mac 处理", "Handled by Mac")))
+            } else {
+                if (preferences.holdForSecondaryClick)
+                    add(Triple(1, t("按住，然后松开", "Hold, then lift"), t("右键点按", "Right-click")))
+                add(Triple(2, t("双指轻点", "Two-finger tap"), t("右键点按", "Right-click")))
+                add(Triple(3, t("三指轻点", "Three-finger tap"), t("中键点按", "Middle-click")))
+                add(Triple(3, t("三指轻点两下", "Three-finger double-tap"), t("缩放画面或还原", "Zoom view or reset")))
+                add(Triple(2, t("捏合", "Pinch"), if (preferences.pinchTarget == PinchTarget.VIEWPORT)
+                    t("放大平板画面", "Zoom view") else t("在 Mac App 中缩放", "Zoom in Mac app")))
+            }
+            add(Triple(4, t("四指轻点", "Four-finger tap"), t("显示或隐藏控制", "Show or hide controls")))
+        }
         touchItems.forEachIndexed { idx, (dots, gesture, action) ->
             if (idx > 0) SettingsDivider()
             GestureRow(dots, gesture, action)
@@ -977,7 +1054,7 @@ private fun GesturesGuidePage(isZh: Boolean) {
     }
 
     SettingsGroup(
-        header = if (isZh) "更多手势（等同 MacBook 触控板）" else "More Gestures",
+        header = if (isZh) "更多触控板手势" else "More Trackpad Gestures",
         footer = if (isZh) "双指轻点会稍等片刻，看是否还有下一次轻点（智能缩放）。" else "Two-finger tap waits briefly to distinguish Smart Zoom."
     ) {
         GestureRow(2, if (isZh) "双指轻点两下" else "Two-finger double-tap", if (isZh) "智能缩放" else "Smart Zoom")
@@ -1073,6 +1150,10 @@ private fun ControllerSettingsPage(
         header = null,
         footer = if (isZh) "来自 Mac 游戏的振动和扳机效果，适用于受支持的控制器和屏幕控制器。" else "Rumble and trigger haptics for hardware and on-screen controllers."
     ) {
+        SettingsRowText(if (isZh) "实体手柄" else "Hardware Controller",
+            if (LocalInputHardware.current.gamepad) { if (isZh) "已连接" else "Connected" }
+            else if (isZh) "未检测到" else "Not Detected")
+        SettingsDivider()
         SettingsToggleRow(
             title = if (isZh) "控制器振动" else "Controller Rumble",
             checked = preferences.controllerRumble,
@@ -1111,7 +1192,8 @@ private fun ControllerSettingsPage(
 
     SettingsGroup(
         header = if (isZh) "会话中" else "In Session",
-        footer = if (isZh) "「屏幕上」会将控制器叠放在 Mac 画面上。「仅控制器」会将画面留在 Mac 自身的屏幕上，平板仅作为控制器。" else "On Screen overlays controls on Mac video; Controller Only keeps video on Mac."
+        footer = if (isZh) "「屏幕上」会将手柄叠放在 Mac 画面上。接入实体手柄时隐藏这层按键，断开后恢复。「仅控制器」仍可使用屏幕按键。"
+            else "A connected gamepad hides the on-screen overlay until unplugged. The dedicated Controller Only screen remains available."
     ) {
         Row(
             modifier = Modifier
@@ -1137,15 +1219,23 @@ private fun ControllerSettingsPage(
  */
 @Composable
 private fun CustomKeysPage(
+    macApps: List<app.yosei.pad.protocol.MacAppItem>,
     customKeys: List<CustomKeyItem>,
     isZh: Boolean,
     onAdd: (CustomKeyItem) -> Unit,
     onRemove: (String) -> Unit
 ) {
     val palette = LocalYoseiPalette.current
-    var label by remember { mutableStateOf("") }
-    var keyChar by remember { mutableStateOf("F") }
-    var mods by remember { mutableLongStateOf(MacKeyMap.MOD_SHIFT) }
+    var adding by remember { mutableStateOf(false) }
+    if (adding) {
+        ShortcutEditor(isZh, macApps, onSave = {
+            onAdd(it)
+            adding = false
+        }, onDismiss = { adding = false })
+    }
+    SettingsGroup(null) {
+        SettingsNavRow(if (isZh) "新增快捷键" else "Add Shortcut", "", Icons.Rounded.Add) { adding = true }
+    }
 
     if (customKeys.isEmpty()) {
         SettingsGroup(header = null) {
@@ -1163,6 +1253,8 @@ private fun CustomKeysPage(
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
+                Text(if (isZh) "添加自定按键" else "Add Custom Key", color = palette.accent,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.clickable { adding = true }.padding(12.dp))
             }
         }
     } else {
@@ -1179,7 +1271,8 @@ private fun CustomKeysPage(
                         Text(item.label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         Text(
                             text = CustomKeyStore.formatShortcutBadge(item.macVk, item.mods) +
-                                (item.bundleId?.let { " · $it" } ?: if (isZh) " · 所有 App" else " · All Apps"),
+                                (item.bundleId?.let { id -> " · " + (macApps.firstOrNull { it.bundleId == id }?.name ?: id) }
+                                    ?: if (isZh) " · 所有 App" else " · All Apps"),
                             color = palette.textSecondary,
                             fontSize = 12.sp
                         )
@@ -1192,121 +1285,11 @@ private fun CustomKeysPage(
         }
     }
 
-    SettingsGroup(header = if (isZh) "新增快捷键" else "Add Shortcut") {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = { label = it },
-                    singleLine = true,
-                    label = { Text(if (isZh) "名称（如 查找全部）" else "Label") },
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = keyChar,
-                    onValueChange = { keyChar = it.take(1).uppercase() },
-                    singleLine = true,
-                    label = { Text(if (isZh) "按键" else "Key") },
-                    modifier = Modifier.width(86.dp)
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    Triple(YoseiIcons.KeyControl, "Control", MacKeyMap.MOD_CONTROL),
-                    Triple(YoseiIcons.KeyOption, "Option", MacKeyMap.MOD_OPTION),
-                    Triple(YoseiIcons.KeyShift, "Shift", MacKeyMap.MOD_SHIFT),
-                    Triple(YoseiIcons.KeyCommand, "Command", MacKeyMap.MOD_COMMAND)
-                ).forEach { (vec, desc, bit) ->
-                    val on = (mods and bit) != 0L
-                    BronzeIconSegmentChip(vec, desc, on, { mods = mods xor bit }, Modifier.weight(1f))
-                }
-            }
-            Button(
-                onClick = {
-                    val ch = keyChar.firstOrNull() ?: return@Button
-                    val vk = charToMacVk(ch) ?: return@Button
-                    val badge = CustomKeyStore.formatShortcutBadge(vk, mods)
-                    onAdd(
-                        CustomKeyItem(
-                            id = "ck_${System.currentTimeMillis()}",
-                            label = label.ifBlank { badge },
-                            macVk = vk,
-                            mods = mods
-                        )
-                    )
-                    label = ""
-                },
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(if (isZh) "添加到自定按键" else "Add Custom Key")
-            }
-        }
-    }
 }
 
 fun charToMacVk(ch: Char): Int? = MacKeyMap.charToHidUsage(ch)
 
 // --- Shared iOS-styled Settings Primitives ---
-
-@Composable
-fun DisplaySizeThreeThumbnails(
-    selected: ScalePreset,
-    isZh: Boolean,
-    onSelect: (ScalePreset) -> Unit
-) {
-    val palette = LocalYoseiPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        ScalePreset.entries.forEach { preset ->
-            val isSel = selected == preset
-            val winScale = when (preset) {
-                ScalePreset.LARGER_TEXT -> 0.84f
-                ScalePreset.DEFAULT -> 0.68f
-                ScalePreset.MORE_SPACE -> 0.52f
-            }
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onSelect(preset) }
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(66.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Brush.verticalGradient(listOf(palette.accent.copy(alpha = 0.25f), palette.accent.copy(alpha = 0.55f))))
-                        .border(if (isSel) 2.dp else 1.dp, if (isSel) palette.textPrimary else palette.borderSubtle, RoundedCornerShape(12.dp))
-                        .padding(6.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = Color.White.copy(alpha = 0.94f),
-                        modifier = Modifier
-                            .fillMaxWidth(winScale)
-                            .fillMaxHeight(winScale)
-                    ) {}
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = if (isZh) preset.labelZh else preset.labelEn,
-                    color = palette.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
-                )
-                Spacer(Modifier.height(4.dp))
-                BronzeRadioCircle(selected = isSel)
-            }
-        }
-    }
-}
 
 @Composable
 private fun BronzeRadioCircle(selected: Boolean) {
@@ -1455,7 +1438,7 @@ fun BronzeIconSegmentChip(
 }
 
 @Composable
-private fun SettingsGroup(
+internal fun SettingsGroup(
     header: String?,
     footer: String? = null,
     content: @Composable () -> Unit
@@ -1503,7 +1486,7 @@ private fun SettingsGroup(
 }
 
 @Composable
-private fun SettingsDivider() {
+internal fun SettingsDivider() {
     val palette = LocalYoseiPalette.current
     HorizontalDivider(
         color = palette.textPrimary.copy(alpha = if (palette.isDark) 0.10f else 0.07f),
@@ -1543,7 +1526,7 @@ private fun BuiltInTailnetPage(
 
     SettingsGroup(
         header = if (isZh) "免安装内置 Tailscale (tsnet)" else "Install-Free Built-in Tailscale (tsnet)",
-        footer = if (isZh) "无需在 Android 平板上安装独立 Tailscale App，也不占用系统 VPN 槽位。登录同一个 Tailscale 账号后，外出时自动经加密 WireGuard / UDP 7703 直连家里的 Mac。" else "Runs completely inside $APP_TITLE without installing the Tailscale app or occupying Android's system VPN slot."
+        footer = if (isZh) "内置 Tailscale 不占用系统 VPN，可直连或通过中继连接 Mac。使用独立版时，请到「Mac 设置 → 专用 VPN」保存地址。" else "Built-in Tailscale supports direct and relayed connections without using the Android VPN slot. For standalone Tailscale, use Mac Settings → Private VPN."
     ) {
         Column(
             modifier = Modifier
@@ -1816,7 +1799,7 @@ private fun PrivateConnectionInfoPage(isZh: Boolean) {
     val palette = LocalYoseiPalette.current
     SettingsGroup(
         header = if (isZh) "端对端加密架构" else "End-to-End Encryption",
-        footer = if (isZh) "你的屏幕画面、按键输入、音频和剪贴板仅在你的平板与 Mac 之间直连传输，不经过任何云端服务器。" else "Video, input, audio, and clipboard travel directly between your tablet and Mac—never via any cloud server."
+        footer = if (isZh) "画面、输入、音频和剪贴板在平板与 Mac 之间加密传输。使用 Tailscale 时，网络可能经过中继。" else "Video, input, audio and clipboard data are encrypted between the tablet and Mac. Tailscale connections can use a relay."
     ) {
         val items = listOf(
             "Noise_XX_25519_AESGCM_SHA256" to
@@ -1845,9 +1828,9 @@ private fun ScreensLearnMorePage(isZh: Boolean) {
     ) {
         val items = listOf(
             (if (isZh) "仅此屏幕" else "Only This Screen") to
-                (if (isZh) "将所有 Mac 窗口汇聚到平板上，同时可熄灭或遮盖 Mac 自身屏幕（私密幕布模式），非常适合躺在沙发或外出远程办公。" else "Gathers Mac windows onto your tablet and lets your Mac screen stay dark for privacy."),
+                (if (isZh) "由 Mac 处理程序坞和窗口的迁移。其他桌面上的窗口可能留在原处。回到普通桌面后，可用「将窗口移到这里」请求 Mac 移动窗口。" else "The Mac handles the Dock and windows. Windows on other Spaces may remain there. Return to a desktop to move a window here."),
             (if (isZh) "在 Mac 旁边" else "Beside Your Mac") to
-                (if (isZh) "将 Android 平板作为 Mac 的一块独立 Retina 扩展副屏，可直接把窗口拖移到平板或一键「将窗口带到这里」。" else "Uses your Android tablet as a Retina sidecar display beside your Mac."),
+                (if (isZh) "将 Android 平板作为 Mac 的一块独立 Retina 扩展副屏，可直接把窗口拖移到平板或使用「将窗口移到这里」。" else "Uses your Android tablet as a Retina sidecar display beside your Mac."),
             (if (isZh) "横竖屏自动重排" else "Automatic Rotation Reflow") to
                 (if (isZh) "旋转平板或分屏调整窗口大小时， $APP_TITLE 会自动向 Mac 发送 canvas 尺寸更新，实时适配 Mac 虚拟显示器比例。" else "Rotating your tablet automatically sends a canvas update so macOS reflows cleanly.")
         )
@@ -1917,7 +1900,7 @@ fun IosSwitch(
 }
 
 @Composable
-private fun SettingsToggleRow(
+internal fun SettingsToggleRow(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
@@ -1944,7 +1927,7 @@ private fun SettingsToggleRow(
 }
 
 @Composable
-private fun SettingsRowText(title: String, trailing: String) {
+internal fun SettingsRowText(title: String, trailing: String) {
     val palette = LocalYoseiPalette.current
     Row(
         modifier = Modifier
@@ -1960,7 +1943,7 @@ private fun SettingsRowText(title: String, trailing: String) {
 }
 
 @Composable
-private fun SettingsNavRow(
+internal fun SettingsNavRow(
     title: String,
     trailing: String,
     leadingIcon: ImageVector? = null,
@@ -2240,6 +2223,114 @@ private fun AutoUnlockSettingsPage(
                 fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
             )
+        }
+    }
+}
+
+private fun LockDelay.label(zh: Boolean) = when (this) {
+    LockDelay.IMMEDIATELY -> if (zh) "立即" else "Immediately"
+    LockDelay.NEVER -> if (zh) "永不" else "Never"
+    else -> if (zh) "${seconds / 60} 分钟" else "${seconds / 60} min"
+}
+
+@Composable
+private fun DisconnectLockSettings(
+    state: MacDesktopState,
+    name: String,
+    zh: Boolean,
+    apply: (MacDesktopState, DisconnectLockPolicy) -> Unit
+) {
+    val palette = LocalYoseiPalette.current
+    val saved = state.policy
+    if (saved == null) {
+        SettingsGroup(header = null) {
+            SettingsRowText(if (zh) "当前 Mac 未提供锁定设置" else "Lock settings unavailable", "")
+        }
+        return
+    }
+    var draft by remember(state.generation, saved, state.result) { mutableStateOf(saved) }
+    val waiting = state.result == PolicyResult.WAITING
+    val changed = draft != saved
+    val status = when {
+        changed && draft.isLessRestrictiveThan(saved) -> if (zh) "延迟或取消锁定后，旁人可能直接使用这台 Mac。"
+            else "Delaying or disabling locking may let others use this Mac."
+        changed -> if (zh) "确认后会将这两项设置保存到 Mac。" else "Confirm to save both settings on your Mac."
+        waiting -> if (zh) "正在等待 Mac 确认，请留意 Mac 上的验证提示。" else "Waiting for the Mac. Check for an approval prompt."
+        state.result == PolicyResult.CONFIRMED -> if (zh) "Mac 已确认" else "Confirmed by Mac"
+        state.result == PolicyResult.DIFFERENT -> if (zh) "Mac 未接受更改，已保留它回传的设置。" else "The Mac returned different settings."
+        state.result == PolicyResult.TIMEOUT -> if (zh) "未收到确认，仍显示上次上报的值。请在 Mac 上核实。" else "No reply. Check the last reported values on your Mac."
+        state.result == PolicyResult.NOT_SENT -> if (zh) "发送失败，请检查连接。" else "Not sent. Check the connection."
+        else -> if (zh) "断开后，Mac 会根据连接方式决定使用哪一项延时。" else "The Mac decides which delay applies when you disconnect."
+    }
+    SettingsGroup(header = name, footer = status) {
+        LockDelayOptions(if (zh) "附近" else "Nearby", draft.near, zh, waiting) {
+            draft = draft.copy(near = it)
+        }
+        SettingsDivider()
+        LockDelayOptions(if (zh) "外出" else "Away", draft.away, zh, waiting) {
+            draft = draft.copy(away = it)
+        }
+    }
+    if (changed || waiting) {
+        Button(
+            onClick = { apply(state, draft) },
+            enabled = changed && !waiting,
+            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (waiting) {
+                CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(if (waiting) {
+                if (zh) "等待 Mac 确认…" else "Waiting for Mac…"
+            } else {
+                if (zh) "确认更改" else "Apply Changes"
+            }, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun LockDelayOptions(
+    title: String,
+    value: LockDelay,
+    zh: Boolean,
+    waiting: Boolean,
+    choose: (LockDelay) -> Unit
+) {
+    SettingsRowText(title, value.label(zh))
+    if (waiting) return
+    // Same segmented controls as refresh rate. Fall back to the sheet's radio
+    // rows in split screen or with large system text.
+    val palette = LocalYoseiPalette.current
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) {
+        val minWidth = if (zh) 442.dp else 532.dp
+        if (maxWidth >= minWidth * LocalDensity.current.fontScale) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LockDelay.entries.forEach { option ->
+                    BronzeSegmentChip(
+                        text = option.label(zh),
+                        selected = option == value,
+                        onClick = { choose(option) },
+                        modifier = Modifier.weight(1f).semantics { selected = option == value }
+                    )
+                }
+            }
+        } else {
+            Column {
+                LockDelay.entries.forEach { option ->
+                    Row(
+                        Modifier.fillMaxWidth().semantics { selected = option == value }
+                            .clickable { choose(option) }.padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(option.label(zh), color = palette.textPrimary, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        BronzeRadioCircle(selected = option == value)
+                    }
+                }
+            }
         }
     }
 }

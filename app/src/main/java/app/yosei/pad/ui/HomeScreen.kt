@@ -3,6 +3,17 @@ package app.yosei.pad.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -46,19 +57,19 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -94,6 +105,7 @@ import app.yosei.pad.protocol.MacPreviewStore
 import app.yosei.pad.protocol.SessionMode
 import app.yosei.pad.protocol.SessionState
 import app.yosei.pad.protocol.YoseiWire
+import app.yosei.pad.protocol.MacEndpoint
 import app.yosei.pad.tailnet.BuiltInTailnetManager
 import kotlinx.coroutines.delay
 
@@ -128,6 +140,8 @@ fun HomeScreen(
     sessionState: SessionState,
     preferences: PadPreferences,
     onOpenSettings: () -> Unit,
+    onOpenVpnConnections: () -> Unit = onOpenSettings,
+    onMacSettings: (String) -> Unit = { onOpenSettings() },
     onOpenBuiltInTailscale: () -> Unit = onOpenSettings,
     onConnect: (host: String, port: Int, name: String, mode: SessionMode) -> Unit,
     onCancelConnect: () -> Unit,
@@ -138,14 +152,19 @@ fun HomeScreen(
     val isZh = preferences.language == AppLanguage.ZH
 
     var showAddMacDialog by remember { mutableStateOf(false) }
-    var awayDialogMac by remember { mutableStateOf<HomeMacCardModel?>(null) }
+    var testKey by remember { mutableStateOf<String?>(null) }
+    var forgetKey by remember { mutableStateOf<String?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var setup by remember { mutableStateOf(false) }
     var activeMoreMenu by remember { mutableStateOf<Pair<HomeMacCardModel, Rect>?>(null) }
     var homeGlassBackdrop by remember { mutableStateOf<LiveBackdropSnapshot?>(null) }
     var dismissedErrorMessage by remember { mutableStateOf<String?>(null) }
     val rootView = LocalView.current
     val density = LocalDensity.current
 
-    val activeErrorMsg = (sessionState as? SessionState.Error)?.message
+    val activeErrorMsg = (sessionState as? SessionState.Error)?.let { error ->
+        error.checks?.let { it.summary(isZh) + "\n" + error.message } ?: error.message
+    }
     LaunchedEffect(activeErrorMsg) {
         if (activeErrorMsg == null) {
             dismissedErrorMessage = null
@@ -176,15 +195,9 @@ fun HomeScreen(
     val cards = remember(discoveredMacs, pairedMacs, isZh) {
         val list = mutableListOf<HomeMacCardModel>()
         val usedHosts = HashSet<String>()
-        val usedNamesLower = HashSet<String>()
         val usedKeys = HashSet<String>()
         for (pm in pairedMacs) {
-            val matchingDiscs = discoveredMacs.filter {
-                (it.hostKeyBase64.isNotBlank() && it.hostKeyBase64 == pm.keyBase64) ||
-                    it.name.equals(pm.name, ignoreCase = true) ||
-                    it.host == pm.host ||
-                    (pm.tailscaleHost.isNotBlank() && it.host == pm.tailscaleHost)
-            }
+            val matchingDiscs = discoveredMacs.filter { pm.matchesDiscovery(it) }
             val disc = matchingDiscs.firstOrNull { !it.source.equals("Tailscale", ignoreCase = true) }
                 ?: matchingDiscs.firstOrNull()
             val host = disc?.host ?: pm.host
@@ -206,7 +219,6 @@ fun HomeScreen(
             for (md in matchingDiscs) {
                 usedHosts.add("${md.host}:${md.port}")
             }
-            usedNamesLower.add(pm.name.lowercase())
             list.add(
                 HomeMacCardModel(
                     id = pm.keyBase64,
@@ -223,9 +235,8 @@ fun HomeScreen(
             )
         }
         for (dm in discoveredMacs) {
-            if ("${dm.host}:${dm.port}" in usedHosts) continue
+            if (dm.hostKeyBase64.isBlank() && "${dm.host}:${dm.port}" in usedHosts) continue
             if (dm.hostKeyBase64.isNotBlank() && dm.hostKeyBase64 in usedKeys) continue
-            if (dm.name.lowercase() in usedNamesLower && dm.source.equals("Tailscale", ignoreCase = true)) continue
             val isTs = dm.source.equals("Tailscale", ignoreCase = true) || BuiltInTailnetManager.isTailscaleAddress(dm.host)
             val isOffline = dm.model.contains("离线")
             val netStatus = when {
@@ -327,13 +338,30 @@ fun HomeScreen(
                     )
                 }
                 Spacer(Modifier.width(10.dp))
-                CircularIconBtn(onClick = { showAddMacDialog = true }) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = if (isZh) "添加 Mac" else "Add Mac",
-                        tint = palette.textPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
+                Box {
+                    CircularIconBtn(onClick = { adding = true }) {
+                        Icon(Icons.Rounded.Add, if (isZh) "添加 Mac" else "Add Mac",
+                            tint = palette.textPrimary, modifier = Modifier.size(22.dp))
+                    }
+                    DropdownMenu(expanded = adding, onDismissRequest = { adding = false },
+                        modifier = Modifier.width(248.dp), shape = RoundedCornerShape(26.dp),
+                        containerColor = palette.surfaceElevated) {
+                        GlassMenuActionRow(YoseiIcons.DisplayScreen,
+                            if (isZh) "通过地址添加…" else "Add by Address…", palette.textPrimary) {
+                            adding = false
+                            showAddMacDialog = true
+                        }
+                        GlassMenuActionRow(YoseiIcons.Globe,
+                            if (isZh) "使用我的 VPN…" else "Use My VPN…", palette.textPrimary) {
+                            adding = false
+                            onOpenVpnConnections()
+                        }
+                        GlassMenuActionRow(YoseiIcons.SettingsGear,
+                            if (isZh) "设置 Mac…" else "Set Up Mac…", palette.textPrimary) {
+                            adding = false
+                            setup = true
+                        }
+                    }
                 }
             }
 
@@ -400,9 +428,10 @@ fun HomeScreen(
                         }
                         items(cards, key = { it.id }) { card ->
                             val isThisConnecting = activeProgress != null &&
-                                (activeProgress.hostAddress == card.host || activeProgress.hostName == card.name)
+                                (activeProgress.pairedKey?.let { it == card.pairedKeyB64 }
+                                        ?: (activeProgress.hostAddress == card.host))
                             val preview = if (preferences.showMacPreview) {
-                                previews[card.id] ?: previews[card.host]
+                                previews[card.id]
                             } else null
 
                             MacShowcaseCard(
@@ -449,9 +478,10 @@ fun HomeScreen(
                             ) {
                                 cards.forEach { card ->
                                     val isThisConnecting = activeProgress != null &&
-                                        (activeProgress.hostAddress == card.host || activeProgress.hostName == card.name)
+                                        (activeProgress.pairedKey?.let { it == card.pairedKeyB64 }
+                                        ?: (activeProgress.hostAddress == card.host))
                                     val preview = if (preferences.showMacPreview) {
-                                        previews[card.id] ?: previews[card.host]
+                                        previews[card.id]
                                     } else null
 
                                     MacShowcaseCard(
@@ -478,10 +508,16 @@ fun HomeScreen(
         }
 
         // §2.3 True iOS 26 Liquid Glass Floating "更多" Menu with live refracted backdrop of the Home card!
-        activeMoreMenu?.let { (menuCard, anchor) ->
-            BackHandler { activeMoreMenu = null }
-            val menuW = with(density) { 244.dp.toPx() }
-            val menuH = with(density) { (if (menuCard.isPaired) 256.dp else 208.dp).toPx() }
+        AnimatedContent(targetState = activeMoreMenu, label = "Mac actions",
+            transitionSpec = { fadeIn(tween(130)) togetherWith fadeOut(tween(110)) }) { popup ->
+            if (popup == null) return@AnimatedContent
+            val (menuCard, anchor) = popup
+            val current = activeMoreMenu == popup
+            BackHandler(enabled = current) { activeMoreMenu = null }
+            val menuW = with(density) { 250.dp.toPx() }
+            var menuH by remember(popup) {
+                mutableFloatStateOf(with(density) { (if (menuCard.isPaired) 302.dp else 258.dp).toPx() })
+            }
             val gapPx = with(density) { 12.dp.toPx() }
             val (leftPx, topPx) = PadUiLogic.clampPopoverOffset(
                 anchorRight = anchor.right,
@@ -493,9 +529,15 @@ fun HomeScreen(
                 gapPx = gapPx
             )
 
+            val pivot = TransformOrigin(
+                ((anchor.center.x - leftPx) / menuW).coerceIn(0f, 1f),
+                ((anchor.center.y - topPx) / menuH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .menuInput(current)
+                    .background(Color.Black.copy(alpha = if (palette.isDark) .16f else .04f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -506,13 +548,19 @@ fun HomeScreen(
                     cornerRadius = 26.dp,
                     backdrop = homeGlassBackdrop,
                     blurRadius = 24.dp,
-                    tintAlpha = if (palette.isDark) 0.50f else 0.52f,
+                    tintAlpha = if (palette.isDark) 0.89f else 0.87f,
                     refractionPx = 16f,
                     dispersionPx = 2.4f,
                     shadowElevation = 24.dp,
                     modifier = Modifier
                         .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
-                        .width(244.dp)
+                        .width(250.dp)
+                        .heightIn(max = with(density) { (rootView.height - 72).coerceAtLeast(1).toDp() })
+                        .onSizeChanged { if (it.height > 0) menuH = it.height.toFloat() }
+                        .animateEnterExit(
+                            enter = scaleIn(tween(210), initialScale = .72f, transformOrigin = pivot),
+                            exit = scaleOut(tween(130), targetScale = .84f, transformOrigin = pivot)
+                        )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -522,11 +570,24 @@ fun HomeScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
                             .padding(vertical = 8.dp)
                     ) {
                         GlassMenuActionRow(
+                            icon = YoseiIcons.DisplayScreen,
+                            label = if (isZh) "屏幕共享…" else "Screen Sharing…",
+                            tint = palette.textPrimary
+                        ) {
+                            activeMoreMenu = null
+                            onConnect(menuCard.host, menuCard.port, menuCard.name, SessionMode.DESKTOP)
+                        }
+                        HorizontalDivider(
+                            color = palette.textPrimary.copy(alpha = .08f),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
+                        )
+                        GlassMenuActionRow(
                             icon = YoseiIcons.Keyboard,
-                            label = if (isZh) "用作键盘" else "Use as Keyboard",
+                            label = if (isZh) "用作键盘和触控板" else "Keyboard & Trackpad",
                             tint = palette.textPrimary
                         ) {
                             activeMoreMenu = null
@@ -546,11 +607,12 @@ fun HomeScreen(
                         )
                         GlassMenuActionRow(
                             icon = YoseiIcons.SettingsGear,
-                            label = if (isZh) "Mac 设置…" else "Mac Settings…",
+                            label = if (!menuCard.isPaired) { if (isZh) "设置…" else "Settings…" }
+                                else if (isZh) "Mac 设置…" else "Mac Settings…",
                             tint = palette.textPrimary
                         ) {
                             activeMoreMenu = null
-                            onOpenSettings()
+                            menuCard.pairedKeyB64?.let(onMacSettings) ?: onOpenSettings()
                         }
                         GlassMenuActionRow(
                             icon = YoseiIcons.Globe,
@@ -558,7 +620,8 @@ fun HomeScreen(
                             tint = palette.textPrimary
                         ) {
                             activeMoreMenu = null
-                            onOpenBuiltInTailscale()
+                            if (menuCard.isPaired) testKey = menuCard.pairedKeyB64
+                            else onOpenBuiltInTailscale()
                         }
                         if (menuCard.isPaired) {
                             GlassMenuActionRow(
@@ -567,7 +630,7 @@ fun HomeScreen(
                                 tint = palette.danger
                             ) {
                                 activeMoreMenu = null
-                                menuCard.pairedKeyB64?.let(onRemovePaired)
+                                forgetKey = menuCard.pairedKeyB64
                             }
                         }
                     }
@@ -576,9 +639,14 @@ fun HomeScreen(
         }
     }
 
+    if (setup) AlertDialog(onDismissRequest = { setup = false },
+        title = { Text(if (isZh) "设置 Mac" else "Set Up Mac") },
+        text = { Text(if (isZh) "在 Mac 上打开 Yosei，让平板和 Mac 接入同一网络。选择电脑，点「连接」，然后在平板输入 Mac 上的配对码。"
+            else "Open Yosei on your Mac. Join the same network on your tablet, choose the Mac, tap Connect and enter the code shown on the Mac.") },
+        confirmButton = { TextButton(onClick = { setup = false }) { Text(if (isZh) "完成" else "Done") } }
+    )
     if (showAddMacDialog) {
         AddMacDialog(
-            discoveredMacs = discoveredMacs,
             isZh = isZh,
             onDismiss = { showAddMacDialog = false },
             onConnect = { host, port, name, mode ->
@@ -588,15 +656,20 @@ fun HomeScreen(
         )
     }
 
-    awayDialogMac?.let { mac ->
-        AwayTailscaleDialog(
-            mac = mac,
-            isZh = isZh,
-            onDismiss = { awayDialogMac = null },
-            onConnectDirect = { ip, port ->
-                awayDialogMac = null
-                onConnect(ip, port, mac.name, SessionMode.DESKTOP)
-            }
+    pairedMacs.singleOrNull { it.keyBase64 == testKey }?.let { mac ->
+        AwayCheckDialog(mac, isZh) { testKey = null }
+    }
+    pairedMacs.singleOrNull { it.keyBase64 == forgetKey }?.let { mac ->
+        AlertDialog(onDismissRequest = { forgetKey = null },
+            title = { Text(if (isZh) "忽略这台 Mac？" else "Forget This Mac?") },
+            text = { Text(if (isZh) "再次连接 ${mac.name} 时需要重新配对。"
+                else "You’ll need to pair again to connect to ${mac.name}.") },
+            confirmButton = {
+                TextButton(onClick = { forgetKey = null; onRemovePaired(mac.keyBase64) }) {
+                    Text(if (isZh) "忽略" else "Forget", color = palette.danger)
+                }
+            },
+            dismissButton = { TextButton(onClick = { forgetKey = null }) { Text(if (isZh) "取消" else "Cancel") } }
         )
     }
 }
@@ -658,7 +731,7 @@ private fun HomeErrorBanner(
                 color = palette.danger,
                 fontSize = 12.5.sp,
                 lineHeight = 17.sp,
-                maxLines = 2,
+                maxLines = 5,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
@@ -691,7 +764,8 @@ private fun GlassMenuActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 18.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -811,7 +885,7 @@ private fun MacShowcaseCard(
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    Surface(
+                    if (!preview.pinned) Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.55f),
                         modifier = Modifier
@@ -1050,7 +1124,9 @@ private fun ConnectionStepsChecklist(
         ChecklistRow(
             done = progress.connectedDoneMs != null,
             icon = "check",
-            label = if (isZh) "已连接到 Mac" else "Connected to Mac",
+            label = if (progress.connectedDoneMs != null) {
+                if (isZh) "Mac 服务端口已连通" else "Mac port reached"
+            } else if (isZh) "正在连接 Mac 服务端口…" else "Connecting to Mac port…",
             timeText = formatSec(step1Sec, isZh),
             accent = palette.accent,
             textColor = if (progress.connectedDoneMs != null) palette.textSecondary else palette.textPrimary
@@ -1058,7 +1134,9 @@ private fun ConnectionStepsChecklist(
         ChecklistRow(
             done = step2Done,
             icon = "lock",
-            label = if (isZh) "已加密" else "Encrypted",
+            label = if (step2Done) {
+                if (isZh) "已建立加密通道" else "Encrypted"
+            } else if (isZh) "建立加密通道" else "Establish encryption",
             timeText = step2Sec?.let { formatSec(it, isZh) } ?: "",
             accent = palette.accent,
             textColor = if (step2Done) palette.textSecondary else palette.textSecondary.copy(alpha = 0.6f)
@@ -1256,14 +1334,13 @@ private fun EmptyMacsShowcase(
 }
 
 @Composable
-private fun AddMacDialog(
-    discoveredMacs: List<DiscoveredMac>,
+internal fun AddMacDialog(
     isZh: Boolean,
     onDismiss: () -> Unit,
     onConnect: (host: String, port: Int, name: String, mode: SessionMode) -> Unit
 ) {
     val palette = LocalYoseiPalette.current
-    var host by remember { mutableStateOf("10.0.2.2") }
+    var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf(YoseiWire.DEFAULT_PORT.toString()) }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -1274,7 +1351,7 @@ private fun AddMacDialog(
             modifier = Modifier.width(460.dp)
         ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1285,152 +1362,32 @@ private fun AddMacDialog(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.clickable(onClick = onDismiss)
-                    )
-                }
-
-                if (discoveredMacs.isNotEmpty()) {
-                    Text(
-                        text = if (isZh) "此网络上的 Mac" else "Macs on this network",
-                        color = palette.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    discoveredMacs.forEach { mac ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.bgBase,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onConnect(mac.host, mac.port, mac.name, SessionMode.DESKTOP) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(mac.name, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                    Text("${mac.host}:${mac.port} · ${mac.model}", color = palette.textSecondary, fontSize = 11.sp)
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(if (isZh) "连接" else "Connect", color = palette.accent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Icon(YoseiIcons.ChevronRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
-                                }
-                            }
-                        }
+                    TextButton(onClick = onDismiss) {
+                        Text(if (isZh) "取消" else "Cancel", color = palette.accent)
                     }
-                    HorizontalDivider(color = palette.borderSubtle)
                 }
 
-                Text(
-                    text = if (isZh) "通过 IP 或 Tailscale 地址连接" else "Connect by IP or Tailscale address",
-                    color = palette.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        singleLine = true,
-                        label = { Text("IP / Tailscale") },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.accent,
-                            unfocusedBorderColor = palette.borderSubtle
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
-                        singleLine = true,
-                        label = { Text(if (isZh) "端口" else "Port") },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.accent,
-                            unfocusedBorderColor = palette.borderSubtle
-                        ),
-                        modifier = Modifier.width(96.dp)
-                    )
-                }
-
+                AddressFields(host, port, isZh, { host = it }, { port = it })
+                val address = MacEndpoint.parse(host, port)
                 Button(
+                    enabled = address != null,
                     onClick = {
-                        val h = host.trim()
-                        if (h.isNotEmpty()) {
-                            onConnect(h, port.toIntOrNull() ?: YoseiWire.DEFAULT_PORT, h, SessionMode.DESKTOP)
-                        }
+                        if (address != null) onConnect(address.host, address.port, address.host, SessionMode.DESKTOP)
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(46.dp)
                 ) {
-                    Text(if (isZh) "连接" else "Connect", fontWeight = FontWeight.SemiBold)
+                    Text(if (isZh) "添加" else "Add", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     }
 }
 
-@Composable
-private fun AwayTailscaleDialog(
-    mac: HomeMacCardModel,
-    isZh: Boolean,
-    onDismiss: () -> Unit,
-    onConnectDirect: (String, Int) -> Unit
-) {
-    val palette = LocalYoseiPalette.current
-    var ip by remember { mutableStateOf(mac.host) }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = palette.surfaceElevated,
-            border = BorderStroke(1.dp, palette.borderSubtle),
-            modifier = Modifier.width(430.dp)
-        ) {
-            Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = if (isZh) "外出时连接 · ${mac.name}" else "Away from Home · ${mac.name}",
-                    color = palette.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = if (isZh) "离开本地 Wi-Fi 时，可通过 Tailscale (100.x.x.x) 或内网穿透地址安全端对端直连这台 Mac。"
-                    else "Away from local Wi-Fi, connect end-to-end encrypted via Tailscale (100.x.x.x) or direct VPN IP.",
-                    color = palette.textSecondary,
-                    fontSize = 13.sp
-                )
-                OutlinedTextField(
-                    value = ip,
-                    onValueChange = { ip = it },
-                    singleLine = true,
-                    label = { Text("Tailscale / VPN IP") },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    OutlinedButton(onClick = onDismiss, shape = CircleShape) {
-                        Text(if (isZh) "取消" else "Cancel", color = palette.textPrimary)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Button(
-                        onClick = { if (ip.isNotBlank()) onConnectDirect(ip.trim(), mac.port) },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White)
-                    ) {
-                        Text(if (isZh) "连接" else "Connect")
-                    }
-                }
-            }
-        }
-    }
+/** Names are not unique. Accept an unkeyed discovery only at this computer’s saved endpoint. */
+internal fun PairedMac.matchesDiscovery(peer: DiscoveredMac): Boolean {
+    if (peer.hostKeyBase64.isNotBlank()) return keyBase64 == peer.hostKeyBase64
+    return peer.port == port && peer.host.isNotBlank() &&
+        (peer.host == host || peer.host == tailscaleHost || peer.host.equals(tailscaleDns, ignoreCase = true))
 }

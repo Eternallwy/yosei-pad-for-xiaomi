@@ -9,13 +9,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import android.view.DragEvent
 import android.view.HapticFeedbackConstants
@@ -26,7 +23,6 @@ import android.view.MotionEvent
 import android.view.TextureView
 import android.view.WindowManager
 import android.widget.Toast
-import java.io.ByteArrayOutputStream
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,12 +48,16 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withStarted
 import app.yosei.pad.crypto.MacUnlockStore
 import app.yosei.pad.crypto.PairedMac
 import app.yosei.pad.crypto.PairingStore
 import app.yosei.pad.input.CustomKeyItem
 import app.yosei.pad.input.CustomKeyStore
 import app.yosei.pad.input.GamepadController
+import app.yosei.pad.input.InputHardware
+import app.yosei.pad.input.InputHardwareMonitor
+import app.yosei.pad.ui.LocalInputHardware
 import app.yosei.pad.input.MacKeyMap
 import app.yosei.pad.input.PinchTarget
 import app.yosei.pad.input.TouchInputController
@@ -68,12 +68,13 @@ import app.yosei.pad.media.OpusMicStreamer
 import app.yosei.pad.protocol.AudioDestination
 import app.yosei.pad.protocol.DisplayConfig
 import app.yosei.pad.protocol.MacDiscovery
+import app.yosei.pad.protocol.MacDisplayMode
 import app.yosei.pad.protocol.MacPreviewSnapshot
 import app.yosei.pad.protocol.MacPreviewStore
+import app.yosei.pad.protocol.SessionDisplayPlan
 import app.yosei.pad.protocol.SessionMediaCallbacks
 import app.yosei.pad.protocol.SessionMode
 import app.yosei.pad.protocol.SessionState
-import app.yosei.pad.protocol.VideoPath
 import app.yosei.pad.protocol.YoseiSession
 import app.yosei.pad.protocol.YoseiWire
 import app.yosei.pad.tailnet.BuiltInTailnetManager
@@ -85,10 +86,22 @@ import app.yosei.pad.ui.HomeScreen
 import app.yosei.pad.ui.KeysOnlyScreen
 import app.yosei.pad.ui.LiveBackdropSnapshot
 import app.yosei.pad.ui.PadPreferences
+import app.yosei.pad.ui.PictureProvider
+import app.yosei.pad.ui.LocalMacMenu
+import app.yosei.pad.ui.MacMenu
 import app.yosei.pad.ui.PadUiLogic
 import app.yosei.pad.ui.PairingDialog
 import app.yosei.pad.ui.RemoteDesktopScreen
-import app.yosei.pad.ui.ScalePreset
+import app.yosei.pad.ui.DesktopControls
+import app.yosei.pad.ui.DesktopEdit
+import app.yosei.pad.ui.DesktopGrid
+import app.yosei.pad.ui.DesktopSizes
+import app.yosei.pad.ui.DesktopStep
+import app.yosei.pad.ui.LocalDesktops
+import app.yosei.pad.ui.LocalPrivateVpn
+import app.yosei.pad.ui.PrivateVpnActions
+import app.yosei.pad.ui.PendingDesktop
+import androidx.compose.runtime.CompositionLocalProvider
 import app.yosei.pad.ui.ScreenGamepadOverlay
 import app.yosei.pad.ui.SettingsPage
 import app.yosei.pad.ui.SettingsSheet
@@ -96,8 +109,8 @@ import app.yosei.pad.ui.YoseiPadTheme
 import app.yosei.pad.ui.YoseiThemeStyle
 import app.yosei.pad.ui.yoseiStrings
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
@@ -108,6 +121,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var pairingStore: PairingStore
     private lateinit var unlockStore: MacUnlockStore
     private lateinit var previewStore: MacPreviewStore
+    private val previewIo = Dispatchers.IO.limitedParallelism(1)
+    private var previewRevision = 0L
     private lateinit var customKeyStore: CustomKeyStore
     private lateinit var macDiscovery: MacDiscovery
     private lateinit var tailnetManager: BuiltInTailnetManager
@@ -117,6 +132,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var session: YoseiSession
     private lateinit var touchController: TouchInputController
     private lateinit var gamepadController: GamepadController
+    private lateinit var hardwareMonitor: InputHardwareMonitor
+    private var hardware by mutableStateOf(InputHardware())
     private lateinit var clipboardManager: ClipboardManager
 
     private var preferences by mutableStateOf(PadPreferences())
@@ -133,14 +150,18 @@ class MainActivity : ComponentActivity() {
     private var hiddenImeBufferNonEmpty = false
     private var virtualDelConsumedByIme = false
     private var screenMetricsTick by mutableIntStateOf(0)
+    private val displayPlan get() = session.displayPlan
+    private var pendingDesktop by mutableStateOf<PendingDesktop?>(null)
+    private var settingsMacKey by mutableStateOf<String?>(null)
 
     private var activeTextureView: TextureView? = null
-    private var backgroundGraceJob: Job? = null
+    private lateinit var retention: SessionRetention
     private var pendingMicEnable = false
     @Volatile private var lastClipboardFromMac: String? = null
     @Volatile private var lastClipboardUriFromMac: String? = null
     @Volatile private var lastClipboardImageHashFromMac: String? = null
     @Volatile private var lastSyncedToMacSignature: String? = null
+    private val dropSequence = java.util.concurrent.atomic.AtomicLong()
     private var clipboardChangedListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     private val micPermissionLauncher = registerForActivityResult(
@@ -195,15 +216,32 @@ class MainActivity : ComponentActivity() {
             scope = lifecycleScope,
             tailnetManager = tailnetManager,
             unlockStore = unlockStore,
+            systemVpn = {
+                val cm = getSystemService(android.net.ConnectivityManager::class.java)
+                cm?.activeNetwork?.takeIf {
+                    cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+                }
+            },
+            pictureSupport = { videoDecoder.pictureSupport },
+            wallpaperRoot = { applicationContext.cacheDir },
+            wallpaperImportRoot = { applicationContext.externalCacheDir },
+            previewsEnabled = preferences.showMacPreview,
             callbacks = object : SessionMediaCallbacks {
                 override fun onVideoParamSets(paramSets: List<ByteArray>) {
                     videoDecoder.onParamSets(paramSets)
                 }
 
                 override fun onVideoFrame(frame: YoseiWire.DecodedVideoFrame) {
+                    videoDecoder.stills.motion(frame)
                     videoDecoder.onVideoFrame(frame)
                     session.markScreenStarted()
                 }
+
+                override fun onStillPicture(picture: app.yosei.pad.protocol.StillPicture) {
+                    videoDecoder.stills.receive(picture)
+                }
+
+                override fun visibleVideoStats() = if (retention.visible) videoDecoder.stats.value else null
 
                 override fun onAudioPacket(packet: YoseiWire.DecodedAudioPacket) {
                     audioPlayer.onAudioPacket(packet)
@@ -261,6 +299,24 @@ class MainActivity : ComponentActivity() {
         )
         session.setAutoUnlockEnabled(preferences.autoUnlockOnLockScreen)
 
+        retention = SessionRetention(
+            scope = lifecycleScope,
+            startService = { SessionKeepAliveService.start(this) },
+            stopService = { SessionKeepAliveService.stop(this) },
+            awaitGrace = {
+                delay(preferences.keepSessionSeconds * 1000L)
+                // A busy Mac agent can outlive the grace period.
+                session.agentState.first { it.activeAgents.isEmpty() }
+            },
+            disconnect = {
+                if (session.state.value is SessionState.Connected) performDisconnect()
+            }
+        )
+        // Keep observing remote disconnects while stopped, independent of Compose rendering.
+        lifecycleScope.launch {
+            session.state.collect { retention.update(isConnected = it is SessionState.Connected) }
+        }
+
         micStreamer = OpusMicStreamer { ptsMicros, opusBytes ->
             session.sendMicPacket(ptsMicros, opusBytes)
         }
@@ -292,7 +348,8 @@ class MainActivity : ComponentActivity() {
             sendRawInput = { session.sendRawInputControl(it, allowUdp = false) },
             // Ultra-low-latency UDP 0x56 0x09 0x10 (with q/r sequencing + TCP fallback) for pointer move.
             sendUdpInput = { session.sendRawInputControl(it, allowUdp = true) },
-            getFrontAppBundleId = { session.macApps.value.firstOrNull { it.isFront }?.bundleId }
+            getFrontAppBundleId = { session.macApps.value.firstOrNull { it.isFront }?.bundleId },
+            nativeTouch = session.nativeTouch
         )
         applyTouchPrefs(preferences)
 
@@ -312,6 +369,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        hardwareMonitor = InputHardwareMonitor(this) { next ->
+            if (next.controllers != hardware.controllers) {
+                gamepadController.reset()
+                // Neither a disappearing overlay nor an unplugged USB pad can release held buttons.
+                if (preferences.gamepadEnabled) session.releaseGamepad()
+            }
+            hardware = next
+        }
+        hardwareMonitor.start()
+
         macDiscovery.start()
         tailnetManager.autoStartIfEnabled()
 
@@ -322,7 +389,9 @@ class MainActivity : ComponentActivity() {
                 host = last.host,
                 port = last.port,
                 displayName = last.name,
-                displayConfig = buildDisplayConfig(SessionMode.DESKTOP),
+                displayConfig = buildDisplayConfig(SessionMode.DESKTOP, newSession = true),
+                savedDisplays = savedDisplays(),
+                discovered = macDiscovery.discovered.value.any { it.host == last.host && it.port == last.port && "离线" !in it.model },
                 fallbackTailscaleHost = last.preferredTailscaleAddress
             )
         }
@@ -339,6 +408,7 @@ class MainActivity : ComponentActivity() {
                 val videoPath by session.videoPath.collectAsState()
                 val macApps by session.macApps.collectAsState()
                 val macWindows by session.macWindows.collectAsState()
+                val readingWindows by session.readingWindows.collectAsState()
                 val edgeState by session.edgeState.collectAsState()
                 val agentState by session.agentState.collectAsState()
                 val audioDestination by session.audioDestination.collectAsState()
@@ -352,6 +422,7 @@ class MainActivity : ComponentActivity() {
                 // Pause background Tailscale port 7700 probing while a session is connecting/active
                 val sessionActive = sessionState is SessionState.Connecting || sessionState is SessionState.Connected
                 LaunchedEffect(sessionActive) {
+                    if (!sessionActive) session.pendingDisconnect()?.join()
                     tailnetManager.setProbingSuppressed(sessionActive)
                 }
 
@@ -394,36 +465,66 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val connectToMac: (String, Int, String, SessionMode) -> Unit = { host, port, name, mode ->
-                    val paired = pairedMacs.firstOrNull {
-                        it.host == host || it.tailscaleHost == host || it.name == name
+                    val knownKey = discovered.firstOrNull { it.host == host && it.port == port }
+                        ?.hostKeyBase64.orEmpty()
+                    val paired = pairedMacs.singleOrNull {
+                        if (knownKey.isNotBlank()) it.keyBase64 == knownKey
+                        else it.port == port && (it.host == host || it.preferredTailscaleAddress == host)
                     }
-                    val peerFallback = tailnetStatus.peers.firstOrNull { p ->
-                        p.isMac && (p.hostName.equals(name, ignoreCase = true) || name.contains(p.hostName, ignoreCase = true))
+                    val peerFallback = tailnetStatus.peers.singleOrNull { p ->
+                        p.isMac && p.hostName.isNotBlank() && p.hostName.equals(name, ignoreCase = true)
                     }?.primaryIp.orEmpty()
                     val fallbackTs = paired?.preferredTailscaleAddress?.ifBlank { peerFallback } ?: peerFallback
                     session.connect(
                         host = host,
                         port = port,
                         displayName = name,
-                        displayConfig = buildDisplayConfig(mode),
+                        displayConfig = buildDisplayConfig(mode, newSession = true),
+                        savedDisplays = if (mode == SessionMode.DESKTOP) savedDisplays() else emptyMap(),
+                        discovered = discovered.any { it.host == host && it.port == port && "离线" !in it.model },
                         fallbackTailscaleHost = fallbackTs
                     )
                 }
 
                 // Re-read display metrics whenever orientation/window size changes (§5.3)
-                val dm = remember(screenMetricsTick) { resources.displayMetrics }
-                val pxW = dm.widthPixels
-                val pxH = dm.heightPixels
-                val (logicalW, logicalH) = PadUiLogic.computeLogicalDisplaySize(
-                    pxWidth = pxW,
-                    pxHeight = pxH,
-                    scaleFactor = preferences.scalePreset.scale
-                )
+                val (pxW, pxH) = remember(screenMetricsTick) { currentWindowPixelSize() }
+                val grid = remember(pxW, pxH, preferences.refreshHz) {
+                    DesktopGrid.forWindow(pxW, pxH, preferences.refreshHz)
+                }
+                val macState by session.desktopFeatures.state.collectAsState()
+                val wallpaper by session.desktopFeatures.wallpaper.view.collectAsState()
+                val actual = macState.display ?: grid.resolve(preferences.desktopSizes.read(macState.pictureKey)).points
+                val logicalW = actual.width
+                val logicalH = actual.height
 
                 val connectedState = sessionState as? SessionState.Connected
                 val isConnected = connectedState != null
                 val connectedMode = connectedState?.sessionMode
                 val firstFrameReady = connectedState?.firstFrameReceived == true
+                val plan = displayPlan
+                var desktopReady by remember(plan) { mutableStateOf(false) }
+
+                LaunchedEffect(plan, connectedMode) {
+                    if (plan == null || connectedMode != SessionMode.DESKTOP) return@LaunchedEffect
+                    if (plan.awaitingRestore) {
+                        // Only a real keyframe sets the video path. The UI fallback below can
+                        // mark the screen started even when the Mac has sent no video yet.
+                        session.videoPath.first { it != null }
+                        delay(1_500L)
+                        if (session.videoPath.value == null) return@LaunchedEffect
+                    }
+                    lifecycle.withStarted {
+                        syncDisplay(plan, settled = true)
+                    }
+                    // A UI timeout is not proof of video. Never tune the temporary 120 Hz canvas.
+                    session.videoPath.first { it != null }
+                    lifecycle.withStarted {
+                        if (displayPlan === plan && !plan.awaitingRestore) {
+                            desktopReady = true
+                            session.desktopVideoReady()
+                        }
+                    }
+                }
 
                 LaunchedEffect(isConnected, connectedMode, firstFrameReady, preferences.darkMode) {
                     val readyForSession = isConnected &&
@@ -432,9 +533,10 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Run session startup/teardown ONCE per connection (not on every 2s RTT ping update!)
-                LaunchedEffect(isConnected, connectedMode) {
-                    if (isConnected && connectedMode != null) {
+                LaunchedEffect(isConnected, connectedMode, plan) {
+                    if (isConnected && connectedMode != null && plan != null) {
                         pairedMacs = pairingStore.listPairedMacs()
+                        gamepadController.reset()
                         // In "only this screen" (!besideMode) private sessions, Mac Yosei suppresses its
                         // local speakers and always streams audio to the tablet (destination=device).
                         val effectiveAudioDest = if (!preferences.besideMode &&
@@ -461,9 +563,10 @@ class MainActivity : ComponentActivity() {
                         }
                         if (!firstFrameReady && connectedMode == SessionMode.DESKTOP) {
                             delay(2200L)
-                            session.markScreenStarted()
+                            if (displayPlan === plan) session.markScreenStarted()
                         }
                     } else {
+                        touchController.cancelActiveGestures()
                         videoDecoder.release()
                         audioPlayer.muted = true
                         audioPlayer.stop()
@@ -489,15 +592,52 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val updatePrefs: (PadPreferences) -> Unit = { newP ->
+                val updatePrefs: (PadPreferences) -> Unit = update@{ newP ->
                     val oldP = preferences
+                    if (newP.desktopSizes.showAll != oldP.desktopSizes.showAll &&
+                        newP == oldP.copy(desktopSizes = oldP.desktopSizes.copy(showAll = newP.desktopSizes.showAll))
+                    ) {
+                        preferences = newP
+                        savePrefs(newP)
+                        return@update
+                    }
+                    if (pendingDesktop != null &&
+                        (newP.refreshHz != oldP.refreshHz || newP.besideMode != oldP.besideMode)
+                    ) {
+                        displayNotice("请等 Mac 确认显示大小后再切换。", "Wait for the Mac to confirm the desktop size.")
+                        return@update
+                    }
+                    // An oversized preset can change size when changing rate.
+                    // The inverse can happen during the temporary startup mode.
+                    if (oldP.refreshHz != newP.refreshHz &&
+                        (session.state.value as? SessionState.Connected)?.sessionMode == SessionMode.DESKTOP &&
+                        displayPlan?.wouldChangeSizeAndRate(buildDisplayConfig(SessionMode.DESKTOP, newP)) == true
+                    ) {
+                        val zh = oldP.language == AppLanguage.ZH
+                        val text = when {
+                            zh -> "当前档位会同时改变分辨率。请先选较小分辨率，等画面稳定后再切换，或在连接前调整刷新率。"
+                            else -> "This also resizes the desktop. Choose a smaller resolution and wait, or change the rate before connecting."
+                        }
+                        Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+                        return@update
+                    }
                     preferences = newP
+                    if (newP.showMacPreview != oldP.showMacPreview) {
+                        session.desktopFeatures.wallpaper.setEnabled(newP.showMacPreview)
+                    }
                     applyTouchPrefs(newP)
                     savePrefs(newP)
                     if (oldP.autoUnlockOnLockScreen != newP.autoUnlockOnLockScreen) {
                         session.setAutoUnlockEnabled(newP.autoUnlockOnLockScreen)
                     }
                     if (session.state.value is SessionState.Connected) {
+                        // Restore the preferred rate before asking the Mac to make this a
+                        // secondary display. A faster secondary display can be promoted to main.
+                        if (oldP.refreshHz != newP.refreshHz ||
+                            (oldP.besideMode != newP.besideMode && displayPlan?.awaitingRestore == true)
+                        ) {
+                            syncDisplay(displayPlan)
+                        }
                         if (oldP.besideMode != newP.besideMode) {
                             session.setScreenMode(newP.besideMode)
                             if (!newP.besideMode && session.audioDestination.value == AudioDestination.MAC) {
@@ -510,10 +650,6 @@ class MainActivity : ComponentActivity() {
                             val padWanted = newP.gameOverlayMode == GameSessionOverlayMode.CONTROLLER
                             val padModel = if (newP.controllerSkin == ControllerSkin.XBOX) "xbox" else "dualSense"
                             session.setGamepadEnabledOnHost(padWanted, padModel)
-                        }
-                        if (oldP.scalePreset != newP.scalePreset || oldP.refreshHz != newP.refreshHz) {
-                            val mode = (session.state.value as? SessionState.Connected)?.sessionMode ?: SessionMode.DESKTOP
-                            session.updateDisplayConfig(buildDisplayConfig(mode))
                         }
                     }
                 }
@@ -549,7 +685,7 @@ class MainActivity : ComponentActivity() {
                 val onDisconnectGraceful: () -> Unit = {
                     val cur = session.state.value as? SessionState.Connected
                     if (cur != null && preferences.showMacPreview && activeTextureView != null) {
-                        capturePreviewAndDisconnect(cur.host, cur.macName)
+                        capturePreviewAndDisconnect()
                     } else {
                         performDisconnect()
                     }
@@ -558,7 +694,8 @@ class MainActivity : ComponentActivity() {
                 val rootView = LocalView.current
                 var settingsBackdrop by remember { mutableStateOf<LiveBackdropSnapshot?>(null) }
 
-                fun openSettingsSheet(page: SettingsPage) {
+                fun openSettingsSheet(page: SettingsPage, macKey: String? = null) {
+                    settingsMacKey = macKey
                     val tv = activeTextureView
                     if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
                         try {
@@ -645,6 +782,43 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val desktopKey = if (connectedMode == SessionMode.DESKTOP) macState.pictureKey else ""
+                val controls = DesktopControls(grid, desktopKey, macState.display, pendingDesktop,
+                    desktopReady && macState.display != null && !wallpaper.localResize && videoPath != null,
+                    session.nativeTouch.cursorMode
+                ) { edit -> chooseDesktop(edit, plan, macState.generation) }
+                val vpnActions = PrivateVpnActions(
+                    testAway = session.awayCheck::test,
+                    canConnect = sessionState is SessionState.Idle || sessionState is SessionState.Error,
+                    save = { key, address ->
+                        val saved = pairingStore.setPrivateVpn(key, address)
+                        pairedMacs = pairingStore.listPairedMacs()
+                        saved
+                    },
+                    connect = connect@{ key, address ->
+                        val state = session.state.value
+                        if (state !is SessionState.Idle && state !is SessionState.Error) return@connect
+                        val mac = pairingStore.listPairedMacs().singleOrNull {
+                            it.keyBase64 == key && it.privateVpn == address
+                        } ?: return@connect
+                        settingsSheetPage = null
+                        session.connect(
+                            host = address.host, port = address.port, displayName = mac.name,
+                            displayConfig = buildDisplayConfig(SessionMode.DESKTOP, newSession = true),
+                            savedDisplays = savedDisplays(), privateVpnKey = mac.keyBase64
+                        )
+                    }
+                )
+                CompositionLocalProvider(
+                    LocalMacMenu provides MacMenu(
+                        pairedMacs, previews, settings = { openSettingsSheet(SettingsPage.MAIN, it) },
+                        away = { openSettingsSheet(SettingsPage.VPN) },
+                        report = { shareDiagnosticReport(includeLogs = false) },
+                        capture = ::captureMacCover, revert = ::revertMacCover
+                    ),
+                    LocalDesktops provides controls, LocalPrivateVpn provides vpnActions, LocalInputHardware provides hardware
+                ) {
+                PictureProvider(preferences, session, connectedState, tailnetStatus, videoDecoder, ::savePictures) {
                 Box(modifier = Modifier.fillMaxSize()) {
                 if (controllerSandboxOpen) {
                     ScreenGamepadOverlay(
@@ -677,9 +851,8 @@ class MainActivity : ComponentActivity() {
                                 s.sessionMode == SessionMode.KEYS_ONLY -> {
                                     KeysOnlyScreen(
                                         connected = s,
+                                        desktopFeatures = session.desktopFeatures,
                                         udpActive = udpActive,
-                                        logicalWidth = logicalW,
-                                        logicalHeight = logicalH,
                                         preferences = preferences,
                                         macApps = macApps,
                                         edgeState = edgeState,
@@ -694,7 +867,6 @@ class MainActivity : ComponentActivity() {
                                         onSendText = { txt -> session.sendControl(YoseiWire.buildTextControl(txt)) },
                                         onSendMedia = { kind -> session.sendControl(YoseiWire.buildMediaControl(kind)) },
                                         onOpenSettings = { page -> openSettingsSheet(page) },
-                                        onSetScalePreset = { p -> updatePrefs(preferences.copy(scalePreset = p)) },
                                         onToggleEdge = { edge -> session.toggleSystemEdge(edge, "toggle") },
                                         onSetTouchMode = { m -> updatePrefs(preferences.copy(touchMode = m)) },
                                         onSetQualityMode = { q -> updatePrefs(preferences.copy(qualityMode = q)) },
@@ -711,9 +883,11 @@ class MainActivity : ComponentActivity() {
 
                                 s.firstFrameReceived -> {
                                     RemoteDesktopScreen(
+                                        localSheetOpen = settingsSheetPage != null || inAppTextInputFocused,
+                                        onOverlayChanged = session::handoffOverlay,
                                         connected = s,
+                                        desktopFeatures = session.desktopFeatures,
                                         videoStatsFlow = videoDecoder.stats,
-                                        udpActive = videoPath == VideoPath.UDP,
                                         logicalWidth = logicalW,
                                         logicalHeight = logicalH,
                                         cursorStateFlow = session.cursor,
@@ -724,6 +898,7 @@ class MainActivity : ComponentActivity() {
                                         preferences = preferences,
                                         macApps = macApps,
                                         macWindows = macWindows,
+                                        readingWindows = readingWindows,
                                         customKeys = customKeys,
                                         edgeState = edgeState,
                                         agentState = agentState,
@@ -754,12 +929,12 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onOpenSettings = { page -> openSettingsSheet(page) },
                                         onTriggerManualUnlock = { session.triggerManualUnlock() },
-                                        onSetScalePreset = { p -> updatePrefs(preferences.copy(scalePreset = p)) },
                                         onSetTouchMode = { m -> updatePrefs(preferences.copy(touchMode = m)) },
                                         onSetQualityMode = { q -> updatePrefs(preferences.copy(qualityMode = q)) },
                                         onSetBesideMode = { b -> updatePrefs(preferences.copy(besideMode = b)) },
-                                        onBringWindowsHere = { id -> session.bringWindowHere(id) },
-                                        onRefreshAppsWindows = { session.requestAppsAndWindows() },
+                                        onOpenMacWindows = session::openMacWindows,
+                                        onChooseMacWindow = { session.chooseMacWindow(it) },
+                                        onDismissMacWindows = { session.dismissMacWindows() },
                                         onActivateMacApp = { bundle -> session.activateMacApp(bundle) },
                                         onSetAudioDestination = onSetAudioDestination,
                                         onSetGameOverlayMode = { gm -> updatePrefs(preferences.copy(gameOverlayMode = gm)) },
@@ -787,6 +962,8 @@ class MainActivity : ComponentActivity() {
                                         sessionState = s,
                                         preferences = preferences,
                                         onOpenSettings = { openSettingsSheet(SettingsPage.MAIN) },
+                                        onOpenVpnConnections = { openSettingsSheet(SettingsPage.VPN_CONNECTIONS) },
+                                        onMacSettings = { key -> openSettingsSheet(SettingsPage.MAIN, key) },
                                         onOpenBuiltInTailscale = { openSettingsSheet(SettingsPage.VPN) },
                                         onConnect = { host, port, name, mode ->
                                             connectToMac(host, port, name, mode)
@@ -797,7 +974,8 @@ class MainActivity : ComponentActivity() {
                                             tailnetManager.refreshNow(forceProbe = true)
                                         },
                                         onRemovePaired = { key ->
-                                            pairingStore.removePairedMac(key)
+                                            removePairingAndPictureLimits(key)
+                                            session.desktopFeatures.wallpaper.clear(key)
                                             pairedMacs = pairingStore.listPairedMacs()
                                         }
                                     )
@@ -813,6 +991,8 @@ class MainActivity : ComponentActivity() {
                                 sessionState = s,
                                 preferences = preferences,
                                 onOpenSettings = { openSettingsSheet(SettingsPage.MAIN) },
+                                onOpenVpnConnections = { openSettingsSheet(SettingsPage.VPN_CONNECTIONS) },
+                                onMacSettings = { key -> openSettingsSheet(SettingsPage.MAIN, key) },
                                 onOpenBuiltInTailscale = { openSettingsSheet(SettingsPage.VPN) },
                                 onConnect = { host, port, name, mode ->
                                     connectToMac(host, port, name, mode)
@@ -823,7 +1003,8 @@ class MainActivity : ComponentActivity() {
                                     tailnetManager.refreshNow(forceProbe = true)
                                 },
                                 onRemovePaired = { key ->
-                                    pairingStore.removePairedMac(key)
+                                    removePairingAndPictureLimits(key)
+                                    session.desktopFeatures.wallpaper.clear(key)
                                     pairedMacs = pairingStore.listPairedMacs()
                                 }
                             )
@@ -846,12 +1027,16 @@ class MainActivity : ComponentActivity() {
                 // §8 Full Searchable Liquid-Glass Settings Sheet (in-window overlay over Home OR live Mac!)
                 settingsSheetPage?.let { page ->
                     SettingsSheet(
+                        desktopState = macState,
+                        onApplyLockPolicy = session.desktopFeatures::applyPolicy,
                         preferences = preferences,
                         pairedMacs = pairedMacs,
                         customKeys = customKeys,
                         screenPxWidth = pxW,
                         screenPxHeight = pxH,
                         initialPage = page,
+                        initialMacKey = settingsMacKey,
+                        macApps = macApps,
                         backdrop = settingsBackdrop,
                         tailnetStatus = tailnetStatus,
                         tailnetProbes = tailnetProbes,
@@ -861,12 +1046,17 @@ class MainActivity : ComponentActivity() {
                         isSessionConnected = sessionState is SessionState.Connected,
                         onPreferencesChange = updatePrefs,
                         onClearPreviews = {
-                            previewStore.clearAll()
+                            session.desktopFeatures.wallpaper.clear()
+                            previewRevision++
                             previews = emptyMap()
+                            lifecycleScope.launch(previewIo) { previewStore.clearAll() }
                         },
                         onAddCustomKey = { item -> customKeys = customKeyStore.add(item) },
                         onRemoveCustomKey = { id -> customKeys = customKeyStore.remove(id) },
-                        onTryControllerSandbox = { controllerSandboxOpen = true },
+                        onTryControllerSandbox = {
+                            session.suspendHandoff("controller-sandbox")
+                            controllerSandboxOpen = true
+                        },
                         onSendDiagnosticReport = { shareDiagnosticReport() },
                         onOpenExternalUrl = { url -> openExternalUrl(url) },
                         onTailnetStartSignIn = { tailnetManager.requestSignIn() },
@@ -886,33 +1076,63 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 }
+                }
+                }
             }
         }
     }
 
+    private fun savePictures(book: app.yosei.pad.protocol.PictureBook) {
+        if (book == preferences.pictureBook) return
+        // Keep picture edits out of applyTouchPrefs and display synchronization.
+        preferences = preferences.copy(pictureBook = book)
+        savePrefs(preferences)
+    }
+
+    private fun removePairingAndPictureLimits(key: String) {
+        pairingStore.removePairedMac(key)
+        previews = previews - key
+        lifecycleScope.launch(previewIo) { previewStore.removePreview(key) }
+        preferences = preferences.copy(
+            desktopSizes = preferences.desktopSizes.choose(key, null),
+            pictureBook = preferences.pictureBook.without(key)
+        )
+        savePrefs(preferences)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (::hardwareMonitor.isInitialized) hardwareMonitor.refresh()
         screenMetricsTick++
+        dropSequence.incrementAndGet()
         // §5.3: Auto-reflow macOS virtual display on tablet rotation / split-window resize via t="canvas"
         val cur = session.state.value as? SessionState.Connected
         if (cur != null && cur.sessionMode == SessionMode.DESKTOP) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (session.state.value is SessionState.Connected) {
-                    session.updateDisplayConfig(buildDisplayConfig(SessionMode.DESKTOP))
+            val plan = displayPlan
+            val tick = screenMetricsTick
+            lifecycleScope.launch {
+                delay(120L)
+                lifecycle.withStarted {
+                    if (tick == screenMetricsTick) syncDisplay(plan)
                 }
-            }, 120L)
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        // Returned within 25s grace window -> cancel pending auto-disconnect! (§8.5)
-        backgroundGraceJob?.cancel()
-        backgroundGraceJob = null
+        hardwareMonitor.refresh()
+        retention.update(isVisible = true, isConnected = session.state.value is SessionState.Connected)
+        if (session.state.value is SessionState.Connected) session.refreshDownlink()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (::session.isInitialized) session.handoffFocus(hasFocus)
+        if (!hasFocus) {
+            dropSequence.incrementAndGet()
+            if (::touchController.isInitialized) touchController.cancelActiveGestures()
+        }
         if (hasFocus && ::session.isInitialized) {
             val desktop = session.state.value as? SessionState.Connected
             if (desktop?.sessionMode == SessionMode.DESKTOP && desktop.firstFrameReceived) {
@@ -935,34 +1155,104 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) dropSequence.incrementAndGet()
+        // Includes local controls. POINTER_UP leaves at least one other contact.
+        if (::session.isInitialized) when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> session.handoffContact(true)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> session.handoffContact(false)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (::session.isInitialized) session.noteInteraction()
+    }
+
     override fun onStop() {
+        session.awayCheck.stop()
+        dropSequence.incrementAndGet()
+        session.suspendHandoff("background")
+        if (hardware.gamepad) {
+            gamepadController.reset()
+            session.releaseGamepad()
+        }
+        touchController.cancelActiveGestures()
         super.onStop()
-        // §8.5 & §9: Keep session alive for 25s when leaving; keep indefinitely if AI Agents are active!
-        if (session.state.value is SessionState.Connected) {
-            backgroundGraceJob?.cancel()
-            backgroundGraceJob = lifecycleScope.launch {
-                delay(preferences.keepSessionSeconds * 1000L)
-                val agentsBusy = session.agentState.value.activeAgents.isNotEmpty()
-                if (!agentsBusy && session.state.value is SessionState.Connected) {
-                    performDisconnect()
+        retention.update(isVisible = false, isConnected = session.state.value is SessionState.Connected)
+    }
+
+    // The source is the live TextureView only. Never include local sheets, keyboards or overlays.
+    private fun captureMacCover(key: String, generation: Long, done: (Boolean) -> Unit) {
+        val desktop = session.desktopFeatures.state.value
+        val tv = activeTextureView
+        val rev = previewRevision
+        fun allowed() = rev == previewRevision && preferences.showMacPreview &&
+            pairedMacs.any { it.keyBase64 == key }
+        if (!allowed() || key.isBlank() || desktop.pictureKey != key || desktop.generation != generation ||
+            !desktop.framePresented || desktopFeaturesBusy() ||
+            tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0
+        ) return done(false)
+        val height = ((tv.height.toFloat() / tv.width) * 640).roundToInt().coerceIn(240, 1_400)
+        val bitmap = runCatching { tv.getBitmap(640, height) }.getOrNull() ?: return done(false)
+        if (session.desktopFeatures.state.value.generation != generation || tv !== activeTextureView) {
+            bitmap.recycle()
+            return done(false)
+        }
+        lifecycleScope.launch(previewIo) {
+            val ok = previewStore.saveCover(key, bitmap)
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                val publish = ok && allowed()
+                if (publish) {
+                    previews = previews + (key to MacPreviewSnapshot(bitmap, System.currentTimeMillis(), pinned = true))
+                } else bitmap.recycle()
+                done(publish)
+            }
+        }
+    }
+
+    private fun desktopFeaturesBusy() = pendingDesktop != null ||
+        session.desktopFeatures.wallpaper.view.value.localResize || session.videoPath.value == null
+
+    private fun revertMacCover(key: String) {
+        val rev = previewRevision
+        if (previews[key]?.pinned != true || !preferences.showMacPreview) return
+        lifecycleScope.launch(previewIo) {
+            previewStore.clearCover(key)
+            val latest = previewStore.loadPreview(key)
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                if (previewRevision == rev && preferences.showMacPreview && pairedMacs.any { it.keyBase64 == key }) {
+                    previews = if (latest == null) previews - key else previews + (key to latest)
                 }
             }
         }
     }
 
-    private fun capturePreviewAndDisconnect(host: String, macName: String) {
+    private fun capturePreviewAndDisconnect() {
         val tv = activeTextureView
-        if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+        val desktop = session.desktopFeatures.state.value
+        val key = desktop.pictureKey
+        if (key.isNotBlank() && desktop.framePresented && previews[key]?.pinned != true &&
+            tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0
+        ) {
             try {
                 val targetW = 640
                 val targetH = ((tv.height.toFloat() / tv.width) * targetW).roundToInt().coerceIn(240, 800)
                 val bmp = tv.getBitmap(targetW, targetH)
                 if (bmp != null) {
-                    previewStore.savePreview(host, bmp)
-                    pairedMacs.firstOrNull { it.host == host || it.name == macName }?.let {
-                        previewStore.savePreview(it.keyBase64, bmp)
+                    // Identity survives VPN address changes. Never assign a capture to a namesake.
+                    val rev = previewRevision
+                    lifecycleScope.launch(previewIo) {
+                        if (!previewStore.savePreview(key, bmp)) return@launch
+                        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                            if (previewRevision == rev && preferences.showMacPreview &&
+                                pairedMacs.any { it.keyBase64 == key }
+                            ) {
+                                previews = previews + (key to MacPreviewSnapshot(bmp, System.currentTimeMillis()))
+                            }
+                        }
                     }
-                    reloadPreviews()
                 }
             } catch (_: Exception) {
             }
@@ -971,19 +1261,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun performDisconnect() {
+        pendingDesktop = null
+        gamepadController.reset()
         stopMicStream()
+        touchController.cancelActiveGestures()
         session.disconnect()
         videoDecoder.release()
     }
 
     private fun reloadPreviews() {
-        val map = LinkedHashMap<String, MacPreviewSnapshot>()
-        for (pm in pairedMacs) {
-            previewStore.loadPreview(pm.keyBase64)?.let { map[pm.keyBase64] = it }
-            previewStore.loadPreview(pm.host)?.let { map[pm.host] = it }
+        if (!preferences.showMacPreview) return
+        val rev = previewRevision
+        val keys = pairedMacs.map { it.keyBase64 }
+        lifecycleScope.launch(previewIo) {
+            val loaded = keys.mapNotNull { key -> previewStore.loadPreview(key)?.let { key to it } }.toMap()
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                if (previewRevision == rev && preferences.showMacPreview) {
+                    previews = loaded.filterKeys { id -> pairedMacs.any { it.keyBase64 == id } } + previews
+                }
+            }
         }
-        previewStore.loadPreview("10.0.2.2")?.let { map["10.0.2.2"] = it }
-        previews = map
     }
 
     private fun applyTouchPrefs(p: PadPreferences) {
@@ -1041,22 +1338,108 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun buildDisplayConfig(mode: SessionMode): DisplayConfig {
+    private fun displayNotice(zh: String, en: String) {
+        Toast.makeText(this, if (preferences.language == AppLanguage.ZH) zh else en, Toast.LENGTH_LONG).show()
+    }
+
+    private fun savedDisplays(): Map<String, app.yosei.pad.protocol.PictureDisplay> {
+        val (w, h) = currentWindowPixelSize()
+        val grid = DesktopGrid.forWindow(w, h, preferences.refreshHz)
+        return preferences.desktopSizes.hosts.mapValues { grid.resolve(it.value).points }
+    }
+
+    private fun chooseDesktop(edit: DesktopEdit, plan: SessionDisplayPlan?, generation: Long) {
+        if (pendingDesktop != null) return
+        if (edit.key != null && pairedMacs.none { it.keyBase64 == edit.key }) return
+        val state = session.state.value
+        val live = session.desktopFeatures.state.value
+        if (generation != live.generation || plan !== displayPlan) return
+        val sizes = preferences.desktopSizes
+        fun save() {
+            val latest = preferences
+            preferences = latest.copy(desktopSizes = edit.apply(latest.desktopSizes))
+            savePrefs(preferences)
+        }
+        if ((state as? SessionState.Connected)?.sessionMode != SessionMode.DESKTOP ||
+            !edit.affects(live.pictureKey, sizes)
+        ) {
+            if (state !is SessionState.Connecting && state !is SessionState.PairingRequired) save()
+            return
+        }
+        if (plan == null || live.display == null || plan.awaitingRestore ||
+            session.videoPath.value == null || session.desktopFeatures.wallpaper.view.value.localResize
+        ) return
+        val (w, h) = currentWindowPixelSize()
+        val selected = edit.apply(sizes).read(live.pictureKey)
+        val target = DesktopGrid.forWindow(w, h, preferences.refreshHz).resolve(selected).points
+        // A display report can arrive after a previous timeout. Before a new manual choice,
+        // compare against the latest actual size, not the earlier unconfirmed request.
+        session.rebaseDisplay(plan)
+        if (target == live.display) {
+            save()
+            return
+        }
+        val change = PendingDesktop(generation, live.pictureKey, edit, target)
+        val config = buildDisplayConfig(SessionMode.DESKTOP, preferences.copy(desktopSizes = edit.apply(sizes)))
+        if (plan.wouldChangeSizeAndRate(config) || !session.submitCanvas(plan, config)) {
+            displayNotice("未发送显示大小更改，请等画面稳定。", "Size change not sent. Wait for the display to settle.")
+            return
+        }
+        dropSequence.incrementAndGet()
+        pendingDesktop = change
+        lifecycleScope.launch {
+            val ok = change.waitForDisplay(session.desktopFeatures.state)
+            if (change !== pendingDesktop) return@launch
+            pendingDesktop = null
+            val now = session.desktopFeatures.state.value
+            if (displayPlan !== plan || !change.sameSession(now)) return@launch
+            if (ok && change.confirmed(now)) {
+                save()
+                Log.i("YoseiDisplay", "Test32 confirmed ${target.width}x${target.height} @${target.scale}x")
+            } else {
+                session.rebaseDisplay(plan)
+                Log.i("YoseiDisplay", "Test32 unconfirmed size, keeping previous preference")
+                displayNotice("未收到匹配的 Mac 显示报告，已保留原设置。",
+                    "No matching display report. Your saved size is unchanged.")
+            }
+            // Rotation/split screen may have been deferred while waiting. Only reflow a changed window.
+            if (currentWindowPixelSize() != (w to h)) lifecycle.withStarted { syncDisplay(plan) }
+        }
+    }
+
+    private fun syncDisplay(plan: SessionDisplayPlan?, settled: Boolean = false) {
+        if (plan == null || plan !== displayPlan || pendingDesktop != null) return
+        val active = session.state.value as? SessionState.Connected ?: return
+        val next = buildDisplayConfig(active.sessionMode)
+        if (plan.awaitingRestore && plan.wouldChangeSizeAndRate(next) && settled) {
+            // Rotation during the temporary 120 Hz startup must not send size and rate together.
+            val same = next.copy(widthPoints = plan.initial.widthPoints, heightPoints = plan.initial.heightPoints)
+            if (!session.submitCanvas(plan, same, true)) return
+            lifecycleScope.launch {
+                delay(1_500L)
+                lifecycle.withStarted { syncDisplay(plan) }
+            }
+            return
+        }
+        session.submitCanvas(plan, next, settled)
+    }
+
+    private fun buildDisplayConfig(
+        mode: SessionMode, prefs: PadPreferences = preferences, newSession: Boolean = false
+    ): DisplayConfig {
         val (pxW, pxH) = currentWindowPixelSize()
-        val (wPts, hPts) = PadUiLogic.computeLogicalDisplaySize(
-            pxWidth = pxW,
-            pxHeight = pxH,
-            scaleFactor = preferences.scalePreset.scale
-        )
+        val grid = DesktopGrid.forWindow(pxW, pxH, if (mode == SessionMode.DESKTOP) prefs.refreshHz else 60)
+        val key = if (newSession || displayPlan == null) "" else session.desktopFeatures.state.value.pictureKey
+        val points = grid.resolve(prefs.desktopSizes.read(key)).points
         return DisplayConfig(
-            widthPoints = wPts,
-            heightPoints = hPts,
-            scale = 2.0, // Always integer Retina 2x for Mac CGVirtualDisplay HiDPI
-            hz = preferences.refreshHz,
-            beside = preferences.besideMode,
-            audioEnabled = !preferences.besideMode || preferences.audioDestination != AudioDestination.MAC,
-            udpEnabled = preferences.udpEnabled,
-            qualityMode = preferences.qualityMode,
+            widthPoints = points.width,
+            heightPoints = points.height,
+            scale = MacDisplayMode.RETINA_SCALE.toDouble(),
+            hz = prefs.refreshHz,
+            beside = prefs.besideMode,
+            audioEnabled = !prefs.besideMode || prefs.audioDestination != AudioDestination.MAC,
+            udpEnabled = prefs.udpEnabled,
+            qualityMode = prefs.qualityMode,
             sessionMode = mode
         )
     }
@@ -1093,6 +1476,8 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) dropSequence.incrementAndGet()
+        if (::session.isInitialized) session.noteInteraction()
         val blockForwardingForInAppUi = settingsSheetPage != null || controllerSandboxOpen || inAppTextInputFocused
         if (session.state.value is SessionState.Connected && !blockForwardingForInAppUi) {
             // When the hidden soft-keyboard IME bridge holds committed context, let virtual keyboard
@@ -1180,161 +1565,102 @@ class MainActivity : ComponentActivity() {
         sendPasteAfter: Boolean,
         skipIfUnchanged: Boolean = false
     ) {
-        val clip = try {
-            clipboardManager.primaryClip
-        } catch (_: Exception) {
-            null
-        }
+        val clip = runCatching { clipboardManager.primaryClip }.getOrNull()
         if (clip == null || clip.itemCount <= 0) {
+            // An explicit Paste with no tablet clip can still use the Mac clipboard.
             if (sendPasteAfter) session.sendOrderedPasteCommand()
             return
         }
+        val gen = session.desktopFeatures.state.value.generation
         val item = clip.getItemAt(0)
-        val uri = item.uri
-        val desc = clip.description
-        val resolvedMime = if (uri != null) contentResolver.getType(uri) else null
-        val isImage = uri != null && (
-            resolvedMime?.startsWith("image/") == true ||
-                desc.hasMimeType("image/*") ||
-                isImageUriExtension(uri)
-            )
-        val rawText = if (!isImage) {
-            item.text?.toString() ?: item.coerceToText(this)?.toString()
-        } else {
-            null
-        }
-
-        // Prevent echo loops when Android fires OnPrimaryClipChangedListener / focus regain
-        // for content that just came from Mac, or duplicate focus-regain sends.
-        if (!sendPasteAfter) {
-            if (uri != null && uri.toString() == lastClipboardUriFromMac) return
-            if (!isImage && rawText != null && rawText == lastClipboardFromMac) return
-            val sig = if (uri != null) "uri:$uri" else if (rawText != null) "text:$rawText" else null
-            if (skipIfUnchanged && sig != null && sig == lastSyncedToMacSignature) return
-        }
-
-        val onDone: (() -> Unit)? = if (sendPasteAfter) {
-            // Strictly ordered over TCP after direct 0x05 OR final 0x08 chunk ACK so ⌘V never overtakes payload
-            { session.sendOrderedPasteCommand() }
-        } else {
-            null
-        }
+        val uri = item.uri?.toString()
+        val text = item.text?.toString()
+        val signature = if (uri != null) "uri:$uri" else text?.let { "text:$it" }
+        if (!sendPasteAfter && ((uri != null && uri == lastClipboardUriFromMac) ||
+            (uri == null && text != null && text == lastClipboardFromMac) ||
+            (skipIfUnchanged && signature != null && signature == lastSyncedToMacSignature))) return
 
         lifecycleScope.launch(Dispatchers.IO) {
-            if (isImage) {
-                val imageUri = uri ?: return@launch
-                val png = encodeUriToPngBytes(imageUri)
-                if (png != null && png.isNotEmpty()) {
-                    val hash = sha256Hex(png)
-                    if (!sendPasteAfter && hash == lastClipboardImageHashFromMac) return@launch
-                    lastSyncedToMacSignature = "uri:$imageUri"
-                    Log.i("YoseiClipboard", "Sending tablet clipboard image to Mac (${png.size} bytes)")
-                    session.sendClipboardImage(png, name = "image.png", onComplete = onDone)
-                    return@launch
-                }
-                if (sendPasteAfter) session.sendOrderedPasteCommand()
+            val ready = prepareClip(clip)
+            if (ready == null) {
+                if (sendPasteAfter) unsupportedClip(gen)
                 return@launch
             }
-            if (!rawText.isNullOrEmpty()) {
-                lastSyncedToMacSignature = "text:$rawText"
-                Log.i("YoseiClipboard", "Sending tablet clipboard text to Mac (${rawText.length} chars)")
-                session.sendClipboardText(rawText, onComplete = onDone)
-            } else if (sendPasteAfter) {
-                session.sendOrderedPasteCommand()
+            if (!sendPasteAfter) {
+                if (!preferences.clipboardSync || !preferences.sendTabletClipboardToMac ||
+                    (ready.image != null && sha256Hex(ready.image) == lastClipboardImageHashFromMac) ||
+                    (ready.text != null && ready.text == lastClipboardFromMac)
+                ) return@launch
             }
+            if (session.sendPreparedClip(gen, ready.frame) {
+                    if (sendPasteAfter) session.sendOrderedPasteCommand()
+                }) lastSyncedToMacSignature = signature
+        }
+    }
+
+    private fun prepareClip(clip: ClipData): TabletClip.Payload? = try {
+        TabletClip.prepare(contentResolver, clip)
+    } catch (e: Exception) {
+        Log.w("YoseiClipboard", "Could not read tablet content (${e.javaClass.simpleName})")
+        null
+    }
+
+    private fun unsupportedClip(generation: Long) = runOnUiThread {
+        if (session.desktopFeatures.state.value.generation == generation) {
+            displayNotice("无法读取这项内容。请选择一段文字或一张图片。", "Choose one readable image or a single text item.")
         }
     }
 
     private fun handleDroppedContent(dragEvent: DragEvent, normX: Float, normY: Float) {
         val clip = dragEvent.clipData ?: return
-        if (session.state.value !is SessionState.Connected || clip.itemCount <= 0) return
-
-        // CRITICAL (Android 7+/11+ package visibility & URI grant): MUST request DragAndDropPermissions
-        // synchronously inside ACTION_DROP BEFORE querying contentResolver.getType() or openInputStream(),
-        // otherwise cross-app screenshot/gallery/중转站 providers fail with "Failed to find provider info"!
-        val dropPermissions = try {
+        val desktop = session.desktopFeatures.state.value
+        if ((session.state.value as? SessionState.Connected)?.sessionMode != SessionMode.DESKTOP ||
+            normX !in 0f..1f || normY !in 0f..1f || desktop.generation < 0 ||
+            pendingDesktop != null || session.desktopFeatures.wallpaper.view.value.localResize
+        ) return
+        val sequence = dropSequence.incrementAndGet()
+        // Android requires the grant during ACTION_DROP, before querying an external content URI.
+        val grant = try {
             requestDragAndDropPermissions(dragEvent)
         } catch (e: Exception) {
-            Log.w("YoseiClipboard", "requestDragAndDropPermissions failed: ${e.message}")
+            Log.w("YoseiClipboard", "Drop permission unavailable (${e.javaClass.simpleName})")
             null
         }
-
-        // Move Mac pointer to drop location and click to focus the target Mac window
-        val x = normX.toDouble()
-        val y = normY.toDouble()
-        session.sendControl(YoseiWire.buildPointerControl("move", x, y))
-        session.sendControl(YoseiWire.buildPointerControl("down", x, y, button = 0))
-        session.sendControl(YoseiWire.buildPointerControl("up", x, y, button = 0))
-
-        val item = clip.getItemAt(0)
-        val uri = item.uri
-        val desc = clip.description
-        val resolvedMime = if (uri != null) {
-            try { contentResolver.getType(uri) } catch (_: Exception) { null }
-        } else null
-        val isImage = uri != null && (
-            resolvedMime?.startsWith("image/") == true ||
-                desc?.hasMimeType("image/*") == true ||
-                isImageUriExtension(uri)
-            )
-        val fallbackText = if (!isImage) {
-            item.text?.toString() ?: item.coerceToText(this)?.toString()
-        } else null
-        Log.i(
-            "YoseiClipboard",
-            "Drop received: uri=$uri mime=$resolvedMime descMimes=${desc?.mimeTypeCount ?: 0} isImage=$isImage permGranted=${dropPermissions != null}"
-        )
-        performAppHaptic()
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                if (isImage) {
-                    val imageUri = uri ?: return@launch
-                    val png = encodeUriToPngBytes(imageUri)
-                    if (png != null && png.isNotEmpty()) {
-                        Log.i("YoseiClipboard", "Sending dropped image to Mac (${png.size} bytes)")
-                        session.sendClipboardImage(png, name = "image.png") {
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                delay(90L)
-                                session.sendOrderedPasteCommand()
-                            }
-                            runOnUiThread {
-                                val s = yoseiStrings(preferences.language)
-                                Toast.makeText(this@MainActivity, s.clipboardSentToast, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        return@launch
-                    } else {
-                        Log.w("YoseiClipboard", "Dropped image URI unreadable or empty: $imageUri")
-                    }
-                }
-                if (!fallbackText.isNullOrEmpty()) {
-                    Log.i("YoseiClipboard", "Sending dropped text to Mac (${fallbackText.length} chars)")
-                    session.sendClipboardText(fallbackText) {
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            delay(90L)
-                            session.sendOrderedPasteCommand()
-                        }
-                        runOnUiThread {
-                            val s = yoseiStrings(preferences.language)
-                            Toast.makeText(this@MainActivity, s.clipboardSentToast, Toast.LENGTH_SHORT).show()
+        fun stillTargeted(): Boolean {
+            val current = session.desktopFeatures.state.value
+            return dropSequence.get() == sequence && retention.visible &&
+                !session.desktopFeatures.wallpaper.view.value.localResize &&
+                current.generation == desktop.generation && current.display == desktop.display
+        }
+        val job = lifecycleScope.launch(Dispatchers.IO) {
+            val ready = prepareClip(clip)
+            if (!stillTargeted()) return@launch
+            if (ready == null) {
+                unsupportedClip(desktop.generation)
+                return@launch
+            }
+            // All controls run on the ordered TCP channel, after the direct item or final chunk ACK.
+            // A touch, rotation, background transition or reconnect invalidates a delayed drop.
+            val sent = session.sendPreparedClip(desktop.generation, ready.frame) {
+                if (stillTargeted()) {
+                    val x = normX.toDouble()
+                    val y = normY.toDouble()
+                    session.sendControl(YoseiWire.buildPointerControl("move", x, y))
+                    session.sendControl(YoseiWire.buildPointerControl("down", x, y, button = 0))
+                    session.sendControl(YoseiWire.buildPointerControl("up", x, y, button = 0))
+                    session.sendOrderedPasteCommand()
+                    runOnUiThread {
+                        if (stillTargeted()) {
+                            performAppHaptic()
+                            Toast.makeText(this@MainActivity, yoseiStrings(preferences.language).clipboardSentToast,
+                                Toast.LENGTH_SHORT).show()
                         }
                     }
-                }
-            } finally {
-                try {
-                    dropPermissions?.release()
-                } catch (_: Exception) {
                 }
             }
+            if (!sent && stillTargeted()) unsupportedClip(desktop.generation)
         }
-    }
-
-    private fun isImageUriExtension(uri: Uri): Boolean {
-        val path = (uri.lastPathSegment ?: uri.path ?: "").lowercase()
-        return path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
-            path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".heic") ||
-            path.endsWith(".heif") || path.endsWith(".bmp")
+        job.invokeOnCompletion { runCatching { grant?.release() } }
     }
 
     private fun detectImageExtension(bytes: ByteArray): String {
@@ -1371,58 +1697,16 @@ class MainActivity : ComponentActivity() {
         return sb.toString()
     }
 
-    private fun encodeUriToPngBytes(uri: Uri): ByteArray? = try {
-        val raw = (
-            try {
-                contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } catch (_: Exception) {
-                null
-            } ?: try {
-                contentResolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.use { afd ->
-                    afd.createInputStream().use { it.readBytes() }
-                }
-            } catch (_: Exception) {
-                null
-            }
-            ) ?: return null
-        if (raw.isEmpty()) return null
-        // Fast path: already PNG and <= 16 MB -> send directly without re-encoding
-        val isPng = raw.size >= 8 &&
-            raw[0] == 0x89.toByte() &&
-            raw[1] == 0x50.toByte() &&
-            raw[2] == 0x4E.toByte() &&
-            raw[3] == 0x47.toByte()
-        if (isPng && raw.size <= 16 * 1024 * 1024) {
-            return raw
-        }
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
-        var sampleSize = 1
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxSide / sampleSize > 4096) {
-            sampleSize *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
-        bmp.recycle()
-        out.toByteArray()
-    } catch (e: Exception) {
-        Log.w("YoseiClipboard", "Failed to read tablet clipboard image URI: ${e.message}")
-        null
-    }
-
     /**
      * §8.13 Diagnostic Report export: ONLY non-sensitive local connection & decoder telemetry.
      * NEVER includes screen pixels, clipboard content, or private keys.
      */
-    private fun shareDiagnosticReport() {
+    private fun shareDiagnosticReport(includeLogs: Boolean = true) {
         val isZh = preferences.language == AppLanguage.ZH
         val st = session.state.value
         val stats = videoDecoder.stats.value
         val dm = resources.displayMetrics
-        val recentLogs = try {
+        val recentLogs = if (!includeLogs) "" else try {
             val proc = Runtime.getRuntime().exec(
                 arrayOf(
                     "logcat", "-d", "-t", "120",
@@ -1439,17 +1723,20 @@ class MainActivity : ComponentActivity() {
             appendLine("=== $reportTitle ===")
             appendLine("Privacy: Contains NO screen pixels, NO clipboard data, NO private keys.")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
-            appendLine("Display: ${dm.widthPixels}x${dm.heightPixels} @ ${dm.density}x, preset=${preferences.scalePreset.name}, hz=${preferences.refreshHz}")
+            appendLine("Display: ${dm.widthPixels}x${dm.heightPixels} @ ${dm.density}x, size=${preferences.desktopSizes.read(session.desktopFeatures.state.value.pictureKey).name}, hz=${preferences.refreshHz}")
             appendLine("Session State: ${st::class.simpleName}")
             if (st is SessionState.Connected) {
-                appendLine("Connected Mac: ${st.macName} (macOS ${st.macOSVersion}, Yosei ${st.appVersion})")
+                if (includeLogs) appendLine("Connected Mac: ${st.macName} (macOS ${st.macOSVersion}, Yosei ${st.appVersion})")
+                else appendLine("macOS ${st.macOSVersion}, Yosei ${st.appVersion}")
                 appendLine("Video: ${session.videoPath.value ?: "pending"}, UDP channel active=${session.udpActive.value}, RTT=${st.rttMs}ms")
             }
             appendLine("Video Decoder: ${stats.width}x${stats.height}, ${stats.fps} fps, frames=${stats.framesDecoded}")
             appendLine("Preferences: touch=${preferences.touchMode}, beside=${preferences.besideMode}, udp=${preferences.udpEnabled}, audio=${preferences.audioDestination}")
             appendLine()
-            appendLine("--- Recent Local Telemetry ---")
-            append(recentLogs)
+            if (includeLogs) {
+                appendLine("--- Recent Local Telemetry ---")
+                append(recentLogs)
+            }
         }
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -1480,7 +1767,7 @@ class MainActivity : ComponentActivity() {
             darkMode = sp.getBoolean("dark", false),
             connectOnLaunch = sp.getBoolean("connectOnLaunch", false),
             keepCellularReady = sp.getBoolean("keepCellularReady", false),
-            scalePreset = runCatching { ScalePreset.valueOf(sp.getString("scale", "DEFAULT") ?: "DEFAULT") }.getOrDefault(ScalePreset.DEFAULT),
+            desktopSizes = DesktopSizes(DesktopStep.legacy(sp.getString("scale", "DEFAULT").orEmpty(), sp.getInt("hz", 60))),
             refreshHz = sp.getInt("hz", 60),
             besideMode = sp.getBoolean("beside", true),
             fillWindows = sp.getBoolean("fillWindows", true),
@@ -1521,18 +1808,21 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         clipboardChangedListener?.let {
             try { clipboardManager.removePrimaryClipChangedListener(it) } catch (_: Exception) {}
         }
         clipboardChangedListener = null
-        backgroundGraceJob?.cancel()
+        hardwareMonitor.close()
+        retention.close()
+        pendingDesktop = null
         macDiscovery.stop()
         stopMicStream()
+        touchController.cancelActiveGestures()
         session.disconnect()
-        tailnetManager.stop()
+        tailnetManager.stop(after = session.pendingDisconnect())
         audioPlayer.muted = true
         audioPlayer.stop()
         videoDecoder.release()
+        super.onDestroy()
     }
 }

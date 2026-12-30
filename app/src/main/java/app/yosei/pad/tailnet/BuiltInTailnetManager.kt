@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -126,6 +127,7 @@ class BuiltInTailnetManager(
     private val probingSuppressed = AtomicBoolean(false)
 
     private val lifecycleGen = AtomicLong(0L)
+    private val engineToken = Any()
     private var startJob: Job? = null
     private var pollJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -172,7 +174,11 @@ class BuiltInTailnetManager(
                 registerNetworkCallback()
                 pushAndroidInterfacesToGo()
                 stateDir.mkdirs()
-                val rc = TsnetNative.nativeStart(stateDir.absolutePath, hostname)
+                val rc = synchronized(engineLock) {
+                    if (!isActive || lifecycleGen.get() != myGen) return@launch
+                    engineOwner = engineToken
+                    TsnetNative.nativeStart(stateDir.absolutePath, hostname)
+                }
                 Log.i(TAG, "TsnetNative.nativeStart(dir=${stateDir.absolutePath}, host=$hostname) -> $rc")
                 if (!isActive || lifecycleGen.get() != myGen) return@launch
                 if (rc != 0) {
@@ -243,8 +249,8 @@ class BuiltInTailnetManager(
         }
     }
 
-    fun stop() {
-        lifecycleGen.incrementAndGet()
+    fun stop(after: Job? = null) {
+        val myGen = lifecycleGen.incrementAndGet()
         startJob?.cancel()
         startJob = null
         pollJob?.cancel()
@@ -253,15 +259,19 @@ class BuiltInTailnetManager(
         unregisterNetworkCallback()
         _status.value = _status.value.copy(state = BuiltInTailnetState.OFF, authUrl = "")
         if (TsnetNative.isAvailable) {
-            // Avoid blocking Android Main Thread (e.g., Activity.onDestroy) on Go tsnet.Server.Close()
-            Thread({
-                try {
-                    TsnetNative.nativeStop()
-                } catch (_: Exception) {
+            // Activity teardown can cancel lifecycleScope. Let the last writer
+            // finish before stopping the process-wide engine on an IO thread.
+            CoroutineScope(Dispatchers.IO).launch {
+                if (after != null) withTimeoutOrNull(1_500L) { after.join() }
+                synchronized(engineLock) {
+                    if (engineOwner !== engineToken || lifecycleGen.get() != myGen) return@launch
+                    engineOwner = null
+                    try {
+                        TsnetNative.nativeStop()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Stopping tsnet failed", e)
+                    }
                 }
-            }, "YoseiTsnetStop").apply {
-                isDaemon = true
-                start()
             }
         }
     }
@@ -470,9 +480,9 @@ class BuiltInTailnetManager(
             )
         } finally {
             try { sock?.close() } catch (_: Exception) {}
-            if (bridgePort > 0) {
-                closeTcpBridge(bridgePort)
-            }
+            // An attached bridge drains on EOF and unregisters itself. Its
+            // listening port can already have been reused for a new session.
+            if (sock == null && bridgePort > 0) closeTcpBridge(bridgePort)
         }
     }
 
@@ -631,6 +641,8 @@ class BuiltInTailnetManager(
     }
 
     companion object {
+        private val engineLock = Any()
+        private var engineOwner: Any? = null
         private const val TAG = "BuiltInTailnet"
         private const val KEY_ENABLED = "builtin_tailnet_enabled"
         private const val PROBE_TTL_AVAILABLE_MS = 90_000L

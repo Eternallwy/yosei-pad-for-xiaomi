@@ -11,8 +11,8 @@ android {
         applicationId = "app.yosei.pad.immersive"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.9.32-pad.2-immersive.3"
+        versionCode = 40
+        versionName = "0.9.36-pad.2-immersive.4-test32"
     }
 
     signingConfigs {

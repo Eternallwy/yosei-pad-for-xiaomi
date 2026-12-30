@@ -4,6 +4,7 @@ import app.yosei.pad.input.MacKeyMap
 import app.yosei.pad.input.PinchTarget
 import app.yosei.pad.input.TouchMode
 import app.yosei.pad.protocol.AudioDestination
+import app.yosei.pad.protocol.MacDisplayMode
 import app.yosei.pad.protocol.QualityMode
 import org.json.JSONObject
 import java.text.BreakIterator
@@ -24,7 +25,8 @@ object PadUiLogic {
     fun computeLogicalDisplaySize(
         pxWidth: Int,
         pxHeight: Int,
-        scaleFactor: Double
+        scaleFactor: Double,
+        refreshHz: Int = 60
     ): Pair<Int, Int> {
         val safeScale = scaleFactor.coerceAtLeast(1.0)
         val isPortrait = pxHeight > pxWidth
@@ -35,7 +37,7 @@ object PadUiLogic {
 
         val w = ((pxWidth / safeScale).roundToInt() and 1.inv()).coerceIn(minW, maxW)
         val h = ((pxHeight / safeScale).roundToInt() and 1.inv()).coerceIn(minH, maxH)
-        return w to h
+        return MacDisplayMode.fitRetina(w, h, pxWidth, pxHeight, refreshHz)
     }
 
     /** Fit the complete decoded desktop in the area left by the controls and IME. */
@@ -344,9 +346,10 @@ object PadUiLogic {
         put("dark", p.darkMode)
         put("connectOnLaunch", p.connectOnLaunch)
         put("keepCellularReady", p.keepCellularReady)
-        put("scale", p.scalePreset.name)
+        put("desktops", p.desktopSizes.json())
         put("hz", p.refreshHz)
         put("quality", p.qualityMode.name)
+        put("pictures", p.pictureBook.json())
         put("beside", p.besideMode)
         put("fillWindows", p.fillWindows)
         put("showPreview", p.showMacPreview)
@@ -382,9 +385,14 @@ object PadUiLogic {
             darkMode = json.optBoolean("dark", defaults.darkMode),
             connectOnLaunch = json.optBoolean("connectOnLaunch", defaults.connectOnLaunch),
             keepCellularReady = json.optBoolean("keepCellularReady", defaults.keepCellularReady),
-            scalePreset = enumOrDefault(json.optString("scale", defaults.scalePreset.name), defaults.scalePreset),
+            desktopSizes = DesktopSizes.parse(
+                json.optJSONObject("desktops"),
+                if (json.has("scale")) DesktopStep.legacy(json.optString("scale"), json.optInt("hz", defaults.refreshHz))
+                else defaults.desktopSizes.general
+            ),
             refreshHz = json.optInt("hz", defaults.refreshHz),
             qualityMode = enumOrDefault(json.optString("quality", defaults.qualityMode.name), defaults.qualityMode),
+            pictureBook = app.yosei.pad.protocol.PictureBook.parse(json.optJSONObject("pictures")),
             besideMode = json.optBoolean("beside", defaults.besideMode),
             fillWindows = json.optBoolean("fillWindows", defaults.fillWindows),
             showMacPreview = json.optBoolean("showPreview", defaults.showMacPreview),

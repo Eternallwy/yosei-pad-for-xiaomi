@@ -8,11 +8,11 @@ import android.util.Log
 import app.yosei.pad.crypto.CPace255Viewer
 import app.yosei.pad.crypto.Curve25519
 import app.yosei.pad.crypto.MacUnlockStore
-import app.yosei.pad.crypto.NoiseCipher
 import app.yosei.pad.crypto.NoiseSplitResult
 import app.yosei.pad.crypto.NoiseXXInitiator
 import app.yosei.pad.crypto.PairingStore
 import app.yosei.pad.input.GamepadSnapshot
+import app.yosei.pad.media.VideoStats
 import app.yosei.pad.tailnet.BuiltInTailnetManager
 import app.yosei.pad.tailnet.BuiltInTailnetState
 import kotlinx.coroutines.CoroutineScope
@@ -34,7 +34,6 @@ import java.io.EOFException
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -46,7 +45,10 @@ data class ConnectionProgress(
     val startedAtMs: Long = System.currentTimeMillis(),
     val connectedDoneMs: Long? = null,
     val encryptedDoneMs: Long? = null,
-    val screenStartAtMs: Long? = null
+    val screenStartAtMs: Long? = null,
+    val localPeer: Boolean = false,
+    val systemVpnOnly: Boolean = false,
+    val pairedKey: String? = null
 )
 
 sealed class SessionState {
@@ -72,7 +74,7 @@ sealed class SessionState {
         val firstFrameReceived: Boolean = false,
         val progress: ConnectionProgress? = null
     ) : SessionState()
-    data class Error(val message: String) : SessionState()
+    data class Error(val message: String, val checks: ConnectionChecks? = null) : SessionState()
 }
 
 data class RemoteCursorState(
@@ -97,7 +99,8 @@ data class MacWindowItem(
     val bundleId: String = "",
     val minimized: Boolean = false,
     val elsewhere: Boolean = false,
-    val front: Boolean = false
+    val front: Boolean = false,
+    val targeted: Boolean = false
 )
 
 data class SystemEdgeState(
@@ -144,7 +147,14 @@ data class DisplayConfig(
     val udpEnabled: Boolean = true,
     val qualityMode: QualityMode = QualityMode.AUTOMATIC,
     val sessionMode: SessionMode = SessionMode.DESKTOP
-)
+) {
+    internal fun hello(deviceName: String, modelName: String): JSONObject = YoseiWire.buildHelloControl(
+        widthPoints, heightPoints, scale, hz, deviceName, modelName, beside,
+        audioEnabled, udpEnabled, qualityMode, sessionMode
+    )
+
+    internal fun canvas(): JSONObject = YoseiWire.buildCanvasControl(widthPoints, heightPoints, scale, hz)
+}
 
 data class MacTailnetInfo(
     val state: String = "off", // off | starting | needsSignIn | needsApproval | on | running
@@ -180,6 +190,8 @@ data class MacUnlockSessionState(
 interface SessionMediaCallbacks {
     fun onVideoParamSets(paramSets: List<ByteArray>)
     fun onVideoFrame(frame: YoseiWire.DecodedVideoFrame)
+    fun onStillPicture(picture: StillPicture) {}
+    fun visibleVideoStats(): VideoStats? = null
     fun onAudioPacket(packet: YoseiWire.DecodedAudioPacket)
     fun onClipboardText(text: String)
     fun onClipboardImage(pngBytes: ByteArray)
@@ -198,7 +210,12 @@ class YoseiSession(
     private val scope: CoroutineScope,
     private val callbacks: SessionMediaCallbacks,
     private val tailnetManager: BuiltInTailnetManager? = null,
-    private val unlockStore: MacUnlockStore? = null
+    wallpaperRoot: () -> java.io.File,
+    wallpaperImportRoot: () -> java.io.File? = { null },
+    previewsEnabled: Boolean,
+    private val unlockStore: MacUnlockStore? = null,
+    private val pictureSupport: () -> ViewerPictureSupport = { ViewerPictureSupport() },
+    private val systemVpn: () -> android.net.Network? = { null }
 ) {
     private val _state = MutableStateFlow<SessionState>(SessionState.Idle)
     val state: StateFlow<SessionState> = _state.asStateFlow()
@@ -211,6 +228,8 @@ class YoseiSession(
 
     private val _macWindows = MutableStateFlow<List<MacWindowItem>>(emptyList())
     val macWindows: StateFlow<List<MacWindowItem>> = _macWindows.asStateFlow()
+    private val _readingWindows = MutableStateFlow(false)
+    val readingWindows = _readingWindows.asStateFlow()
 
     private val _edgeState = MutableStateFlow(SystemEdgeState())
     val edgeState: StateFlow<SystemEdgeState> = _edgeState.asStateFlow()
@@ -251,13 +270,13 @@ class YoseiSession(
     private val unlockErrorSeq = AtomicInteger(0)
     private var autoUnlockDelayJob: Job? = null
 
-    @Volatile private var activeTcpBridgePort: Int = -1
-    @Volatile private var activeUdpBridgePort: Int = -1
+    private var activeUdpBridgePort: Int = -1
     @Volatile private var activeIsTailscale: Boolean = false
+    private var boundVpn: android.net.Network? = null
     private val videoDispatchLock = Any()
     private val videoGate = VideoFrameGate()
+    @Volatile private var lastAcceptedVideoMs = Long.MIN_VALUE
     internal val videoPath = videoGate.path
-    private var lastKeyframeAskMs = 0L
 
     @Volatile private var peerTakesClipboardChunks: Boolean = true
     private val clipboardTransfer = ClipboardTransferEngine(
@@ -268,8 +287,7 @@ class YoseiSession(
     private val udpTransport = YoseiUdpTransport(
         scope = scope,
         onVideoFrame = { frame -> dispatchVideoFrame(VideoPath.UDP, frame) },
-        onAudioPacket = { pkt -> callbacks.onAudioPacket(pkt) },
-        onKeyframeNeeded = { requestKeyframe() }
+        onAudioPacket = { pkt -> callbacks.onAudioPacket(pkt) }
     )
     val udpActive: StateFlow<Boolean> = udpTransport.udpActive
 
@@ -282,13 +300,62 @@ class YoseiSession(
 
     private var socket: Socket? = null
     private var readerJob: Job? = null
-    private var writerJob: Job? = null
+    @Volatile private var writer: SessionWriter? = null
+    val desktopFeatures = MacDesktopFeatures(
+        stateLock, scope, wallpaperRoot, previewsEnabled,
+        trace = { Log.d(TAG, "Test30 $it") },
+        importRoot = wallpaperImportRoot
+    ) { gen, json ->
+        val target = writer
+        if (sessionGen.get() != gen || !isAuthenticated || target == null) false
+        else if (json.optString("t") == "wantWallpaper") target.enqueueOptional(YoseiWire.encodeControl(json))
+        else target.enqueue(YoseiWire.encodeControl(json))
+    }
+    @Volatile private var nativeViewerGen = -1L
+    internal val nativeTouch = NativeTouchChannel(
+        lock = stateLock,
+        current = { gen -> sessionGen.get() == gen && isAuthenticated && !intentionalDisconnect &&
+            currentDisplayConfig?.sessionMode == SessionMode.DESKTOP && writer != null },
+        send = ::sendNativeInput,
+        trace = { Log.i(TAG, "Test30 $it") },
+        orderLock = inputOrderLock,
+        retireMotion = {
+            udpTransport.retireFingerMotion()
+            writer?.retireFingerMotion()
+        }
+    )
+    private var bitrateTrial: SessionBitrateTrial? = null
+    @Volatile private var receiver = ViewerPictureSupport()
+    private var handoff: InitialDesktopHandoff? = null
+    @Volatile private var lastInteractionMs = Long.MIN_VALUE
+    @Volatile private var contactDown = false
+    @Volatile private var overlayOpen = false
+    @Volatile private var windowFocused = true
+    @Volatile private var lastInputUs = Long.MIN_VALUE
+    @Volatile private var closingWriter: Job? = null
+
+    internal val awayCheck = AwayCheck(
+        scope = scope,
+        idle = { _state.value is SessionState.Idle || _state.value is SessionState.Error },
+        paired = { key -> pairingStore.listPairedMacs().singleOrNull { it.keyBase64 == key } },
+        tailnet = tailnetManager,
+        systemVpn = systemVpn
+    )
     private var pingJob: Job? = null
+    internal val checks = SessionChecks(
+        lock = stateLock,
+        current = {
+            desktopFeatures.state.value.takeIf {
+                it.generation == sessionGen.get() && isAuthenticated && !intentionalDisconnect &&
+                    (_state.value as? SessionState.Connected)?.sessionMode == SessionMode.DESKTOP && writer != null
+            }
+        },
+        resizing = { desktopFeatures.wallpaper.view.value.localResize || displayPlan?.awaitingRestore == true },
+        enqueue = { writer?.enqueueOptional(YoseiWire.encodeControl(it)) == true }
+    )
     private var pairingFallbackJob: Job? = null
 
-    @Volatile private var activeOutboundQueue: LinkedBlockingQueue<ByteArray>? = null
     @Volatile private var lastTcpParamSets: List<ByteArray> = emptyList()
-    @Volatile private var sendCipher: NoiseCipher? = null
     @Volatile private var splitResult: NoiseSplitResult? = null
     @Volatile private var activeCPace: CPace255Viewer? = null
     @Volatile private var pairingAttempt: Int = 1
@@ -296,6 +363,9 @@ class YoseiSession(
     @Volatile private var currentPort: Int = YoseiWire.DEFAULT_PORT
     @Volatile private var currentMacName: String = "Mac"
     @Volatile private var currentDisplayConfig: DisplayConfig? = null
+    @Volatile internal var displayPlan: SessionDisplayPlan? = null
+        private set
+    private var pairedDisplays: Map<String, PictureDisplay> = emptyMap()
     @Volatile private var isAuthenticated: Boolean = false
     @Volatile private var intentionalDisconnect: Boolean = false
     @Volatile private var lastProgress: ConnectionProgress? = null
@@ -310,7 +380,10 @@ class YoseiSession(
         port: Int,
         displayName: String,
         displayConfig: DisplayConfig,
-        fallbackTailscaleHost: String = ""
+        fallbackTailscaleHost: String = "",
+        savedDisplays: Map<String, PictureDisplay> = emptyMap(),
+        discovered: Boolean = false,
+        privateVpnKey: String? = null
     ) {
         disconnect()
         val myGen = sessionGen.incrementAndGet()
@@ -319,6 +392,7 @@ class YoseiSession(
         currentPort = port
         currentMacName = displayName
         currentDisplayConfig = displayConfig
+        pairedDisplays = savedDisplays.toMap()
         isAuthenticated = false
         activeCPace = null
         splitResult = null
@@ -332,10 +406,14 @@ class YoseiSession(
         clipboardTransfer.reset()
         _macApps.value = emptyList()
         _macWindows.value = emptyList()
+        _edgeState.value = SystemEdgeState()
+        _macTextFieldFocused.value = false
+        _screensBeside.value = displayConfig.beside
         _agentState.value = AgentSessionState()
 
         val tStart = System.currentTimeMillis()
         val netLabel = when {
+            privateVpnKey != null -> "专用 VPN"
             host == "10.0.2.2" || host == "127.0.0.1" -> "USB / 本地"
             BuiltInTailnetManager.isTailscaleAddress(host) -> "Tailscale"
             else -> "在此网络上"
@@ -344,6 +422,8 @@ class YoseiSession(
             hostName = displayName,
             hostAddress = host,
             networkLabel = netLabel,
+            systemVpnOnly = privateVpnKey != null,
+            pairedKey = privateVpnKey,
             sessionMode = displayConfig.sessionMode,
             startedAtMs = tStart
         )
@@ -351,39 +431,35 @@ class YoseiSession(
 
         val job = scope.launch(Dispatchers.IO) {
             var localSock: Socket? = null
-            var localTcpBridgePort = -1
+            var localWriter: SessionWriter? = null
             try {
-                // Establish TCP socket: direct LAN first, with automatic Tailscale (built-in tsnet or system VPN) failover!
-                val opened = openTcpWithFailover(
+                // Do not let a new hello overtake the previous connection's final bye.
+                closingWriter?.join()
+                if (!isActive || sessionGen.get() != myGen) return@launch
+                // Explicit system VPN and automatic LAN/Tailscale are separate choices.
+                val opened = if (privateVpnKey != null) {
+                    openSystemVpn(host, port, myGen)
+                } else openTcpWithFailover(
                     primaryHost = host,
                     fallbackTailscaleHost = fallbackTailscaleHost,
                     port = port
                 )
                 localSock = opened.socket
-                localTcpBridgePort = opened.tcpBridgePort
                 val resolvedHost = opened.resolvedHost
-                val usedBuiltInTsnet = localTcpBridgePort > 0
-
-                if (!isActive || sessionGen.get() != myGen) {
-                    try { localSock.close() } catch (_: Exception) {}
-                    if (localTcpBridgePort > 0) tailnetManager?.closeTcpBridge(localTcpBridgePort)
-                    return@launch
-                }
-
+                val usedBuiltInTsnet = opened.tcpBridgePort > 0
+                val capabilities = pictureSupport()
                 synchronized(stateLock) {
-                    if (sessionGen.get() != myGen) {
-                        try { localSock.close() } catch (_: Exception) {}
-                        if (localTcpBridgePort > 0) tailnetManager?.closeTcpBridge(localTcpBridgePort)
-                        return@launch
-                    }
+                    if (!isActive || sessionGen.get() != myGen) return@launch
                     socket = localSock
-                    activeTcpBridgePort = localTcpBridgePort
+                    boundVpn = opened.vpn
+                    receiver = capabilities
+                    currentHost = resolvedHost
+                    activeIsTailscale = BuiltInTailnetManager.isTailscaleAddress(resolvedHost) || usedBuiltInTsnet
+                    _usingBuiltInTailnet.value = usedBuiltInTsnet
                 }
-                currentHost = resolvedHost
-                activeIsTailscale = BuiltInTailnetManager.isTailscaleAddress(resolvedHost) || usedBuiltInTsnet
-                _usingBuiltInTailnet.value = usedBuiltInTsnet
 
                 val finalNetLabel = when {
+                    opened.vpn != null -> "专用 VPN"
                     usedBuiltInTsnet -> "内置 Tailscale"
                     activeIsTailscale -> "Tailscale"
                     resolvedHost == "10.0.2.2" || resolvedHost == "127.0.0.1" -> "USB / 本地"
@@ -393,6 +469,9 @@ class YoseiSession(
                 progress = progress.copy(
                     hostAddress = resolvedHost,
                     networkLabel = finalNetLabel,
+                    localPeer = !usedBuiltInTsnet && opened.socket.inetAddress.let {
+                        it.isSiteLocalAddress || it.isLinkLocalAddress
+                    },
                     connectedDoneMs = (tTcpDone - tStart).coerceAtLeast(10L)
                 )
                 if (sessionGen.get() == myGen) {
@@ -418,15 +497,23 @@ class YoseiSession(
                 } catch (_: Exception) {
                     JSONObject()
                 }
-                currentMacName = hostPayload.optString("name", displayName).ifBlank { displayName }
-                peerTakesClipboardChunks = hostPayload.optBoolean("clipboardChunks", true)
+                synchronized(stateLock) {
+                    if (sessionGen.get() != myGen) return@launch
+                    currentMacName = hostPayload.optString("name", displayName).ifBlank { displayName }
+                    peerTakesClipboardChunks = hostPayload.optBoolean("clipboardChunks", true)
+                }
+                if (!isActive || sessionGen.get() != myGen) return@launch
                 val knowsHost = pairingStore.isHostPaired(hostStaticKey)
-                Log.i(TAG, "Noise msg2 OK from '$currentMacName' (knowsHost=$knowsHost, privateVPN=$activeIsTailscale, tsnet=$usedBuiltInTsnet, clipChunks=$peerTakesClipboardChunks)")
+                if (privateVpnKey != null && !acceptsPrivateRoute(
+                        privateVpnKey, Base64.encodeToString(hostStaticKey, Base64.NO_WRAP), knowsHost
+                    )
+                ) throw IOException("VPN 地址对应的 Mac 与所选配对不符，请检查这台 Mac 的地址。")
+                Log.i(TAG, "Noise msg2 OK from '$currentMacName' (knowsHost=$knowsHost, privateVPN=${activeIsTailscale || opened.vpn != null}, tsnet=$usedBuiltInTsnet, clipChunks=$peerTakesClipboardChunks)")
 
                 val viewerPayload = YoseiWire.buildHandshakePayload(
                     deviceName = deviceName,
                     knowsHost = knowsHost,
-                    privateVPN = activeIsTailscale
+                    privateVPN = activeIsTailscale || opened.vpn != null
                 )
                 val (msg3, split) = noise.writeMessage3(viewerPayload)
                 YoseiWire.writeFrame(output, YoseiWire.encodeHandshakeFrame(msg3))
@@ -436,54 +523,60 @@ class YoseiSession(
                 val tEncDone = System.currentTimeMillis()
                 progress = progress.copy(
                     hostName = currentMacName,
+                    pairedKey = if (knowsHost) Base64.encodeToString(hostStaticKey, Base64.NO_WRAP) else null,
                     encryptedDoneMs = (tEncDone - tTcpDone).coerceAtLeast(0L),
                     screenStartAtMs = tEncDone
                 )
-                lastProgress = progress
-                _state.value = SessionState.Connecting(currentMacName, progress)
-
-                splitResult = split
-                sendCipher = split.sendCipher
-
-                val localQueue = LinkedBlockingQueue<ByteArray>(512)
                 synchronized(stateLock) {
-                    if (sessionGen.get() != myGen) return@launch
-                    activeOutboundQueue = localQueue
-                }
-                val wJob = scope.launch(Dispatchers.IO) {
-                    try {
-                        while (isActive && sessionGen.get() == myGen) {
-                            val plaintext = localQueue.take()
-                            if (plaintext.isEmpty() || !isActive || sessionGen.get() != myGen) break
-                            val encrypted = split.sendCipher.encrypt(plaintext)
-                            YoseiWire.writeFrame(output, encrypted)
+                    if (!isActive || sessionGen.get() != myGen) return@launch
+                    lastProgress = progress
+                    _state.value = SessionState.Connecting(currentMacName, progress)
+                    splitResult = split
+                    // Socket ownership passes to this writer until it closes, even
+                    // after a newer session has replaced all the shared fields.
+                    val outbound = SessionWriter(localSock, output, split.sendCipher)
+                    localWriter = outbound
+                    writer = outbound
+                    if (displayConfig.sessionMode == SessionMode.DESKTOP) {
+                        handoff = createHandoff(myGen, outbound)
+                        if (displayConfig.beside) handoff?.stop("beside")
+                    }
+                    // Early hostInfo is harmless. Bind tuning to this writer and only send after auth.
+                    if (displayConfig.sessionMode == SessionMode.DESKTOP) {
+                        bitrateTrial = SessionBitrateTrial(
+                            setRecoveryHz = udpTransport::setRecoveryHz,
+                            udpEnabled = displayConfig.udpEnabled,
+                            beginTransition = { nowUs, hz, reason ->
+                                udpTransport.beginVideoTransition(nowUs)
+                                Log.i(TAG, "Test30 video transition: reason=$reason canvasHz=$hz")
+                            }
+                        ) { control ->
+                            val queued = sessionGen.get() == myGen && isAuthenticated &&
+                                outbound.enqueue(YoseiWire.encodeControl(control))
+                            if (control.optString("t") == "tune") {
+                                Log.i(TAG, "Test30 tune: queued=$queued kbps=${control.optInt("kbps", 0)} " +
+                                    "maxFps=${control.optInt("fps", 0)} kind=${control.optString("kind", "auto")} " +
+                                    "color=${control.optString("msg", "auto")}")
+                            }
+                            queued
                         }
-                    } catch (_: InterruptedException) {
-                    } catch (e: Exception) {
-                        Log.d(TAG, "Writer ended: ${e.message}")
                     }
-                }
-                synchronized(stateLock) {
-                    if (sessionGen.get() == myGen) {
-                        writerJob = wJob
-                    } else {
-                        if (activeOutboundQueue === localQueue) activeOutboundQueue = null
-                        localQueue.clear()
-                        localQueue.offer(POISON_PILL)
-                        wJob.cancel()
-                        return@launch
-                    }
+                    socket = null
                 }
 
-                while (isActive && sessionGen.get() == myGen) {
+                while (true) {
                     val encFrame = YoseiWire.readFrame(input)
+                    // On local shutdown drain the peer's final bytes until EOF or
+                    // the writer's deadline. Never dispatch them into a new session.
+                    if (sessionGen.get() != myGen) continue
+                    if (!isActive) break
                     val plain = split.recvCipher.decrypt(encFrame)
                     if (plain.isEmpty()) continue
                     if (!handleDecryptedMessage(plain, myGen)) break
                 }
             } catch (e: Exception) {
                 if (sessionGen.get() != myGen || intentionalDisconnect) {
-                    Log.i(TAG, "Session disconnected cleanly")
+                    Log.i(TAG, "Local disconnect: reader ended (${e.javaClass.simpleName})")
                 } else {
                     Log.w(TAG, "Session ended: ${e.message}", e)
                     val cur = _state.value
@@ -494,18 +587,27 @@ class YoseiSession(
                                 "远程主机 $currentHost:$port 在握手前关闭了连接（端口 $port 可能未运行 Yosei 服务）"
                             else -> "Connection lost"
                         }
-                        _state.value = SessionState.Error(msg)
+                        synchronized(stateLock) {
+                            if (sessionGen.get() == myGen) {
+                                val checks = ConnectionChecks(
+                                    port, discovered, progress.connectedDoneMs != null, progress.encryptedDoneMs != null,
+                                    isAuthenticated, desktopFeatures.state.value.framePresented, displayConfig.sessionMode
+                                )
+                                _state.value = SessionState.Error(msg, checks)
+                            }
+                        }
                     }
                 }
             } finally {
-                if (sessionGen.get() == myGen) {
-                    cleanupSocket(expectedGen = myGen)
-                } else {
-                    try { localSock?.close() } catch (_: Exception) {}
-                    if (localTcpBridgePort > 0 && activeTcpBridgePort != localTcpBridgePort) {
-                        tailnetManager?.closeTcpBridge(localTcpBridgePort)
+                // Never cancel an attached tsnet bridge by port here. Closing this
+                // specific socket makes Go finish io.Copy and release its own bridge.
+                localWriter?.readerFinished()
+                if (localWriter == null) {
+                    try { localSock?.close() } catch (e: IOException) {
+                        Log.w(TAG, "Handshake socket close failed", e)
                     }
                 }
+                cleanupSocket(expectedGen = myGen)
             }
         }
         synchronized(stateLock) {
@@ -567,21 +669,50 @@ class YoseiSession(
         }
     }
 
-    fun updateDisplayConfig(config: DisplayConfig) {
-        val prev = currentDisplayConfig
-        currentDisplayConfig = config
-        if (isAuthenticated) {
-            if (prev == null || prev.sessionMode != config.sessionMode) {
-                sendHello(config)
-            } else {
-                sendControl(
-                    YoseiWire.buildCanvasControl(
-                        widthPoints = config.widthPoints,
-                        heightPoints = config.heightPoints,
-                        scale = config.scale,
-                        hz = config.hz
-                    )
-                )
+    internal fun submitCanvas(plan: SessionDisplayPlan, config: DisplayConfig, settled: Boolean = false): Boolean =
+        synchronized(stateLock) {
+            val prev = currentDisplayConfig ?: return@synchronized false
+            val out = writer ?: return@synchronized false
+            if (!isAuthenticated || displayPlan !== plan || prev.sessionMode != SessionMode.DESKTOP ||
+                config.sessionMode != prev.sessionMode
+            ) return@synchronized false
+            plan.submit(config, settled) { next ->
+                val resized = prev.widthPoints != next.widthPoints || prev.heightPoints != next.heightPoints ||
+                    prev.scale != next.scale
+                if (resized || prev.beside != next.beside) nativeTouch.cancel()
+                val canvas = next.canvas()
+                if (!out.enqueue(YoseiWire.encodeControl(canvas))) return@submit false
+                if (!InitialDesktopHandoff.accepts(next)) handoff?.stop("mode")
+                else if (resized) handoff?.stop("size-changed")
+                if (prev.hz != next.hz || prev.udpEnabled != next.udpEnabled) {
+                    lastInputUs = Long.MIN_VALUE
+                    udpTransport.resetRecoveryEvidence()
+                }
+                // A size-only edit cannot reset the active per-route data mode.
+                currentDisplayConfig = next.copy(qualityMode = prev.qualityMode)
+                traceDisplayRequest(next, "canvas")
+                bitrateTrial?.onCanvas(next.hz, next.udpEnabled)
+                if (resized) desktopFeatures.wallpaper.canvas(
+                    next.widthPoints, next.heightPoints, callbacks.visibleVideoStats(), canvas.getInt("scale")
+                ) else if (prev.hz != next.hz) desktopFeatures.wallpaper.refreshRateChanged()
+                true
+            }
+        }
+
+    internal fun rebaseDisplay(plan: SessionDisplayPlan) = synchronized(stateLock) {
+        if (displayPlan !== plan) return@synchronized
+        val actual = desktopFeatures.state.value.display ?: return@synchronized
+        if (actual.scale != plan.initial.scale.toInt()) return@synchronized
+        plan.rebase(actual)
+        currentDisplayConfig = currentDisplayConfig?.copy(widthPoints = actual.width, heightPoints = actual.height)
+    }
+
+    internal fun desktopVideoReady() {
+        synchronized(stateLock) {
+            val cfg = currentDisplayConfig ?: return
+            if (isAuthenticated && cfg.sessionMode == SessionMode.DESKTOP && videoPath.value != null) {
+                bitrateTrial?.onVideoReady(cfg.hz)
+                handoff?.ready()
             }
         }
     }
@@ -591,6 +722,38 @@ class YoseiSession(
             nextInputSeq = 0L
             lastReliableInputSeq = 0L
         }
+    }
+
+    // Mac 3500 InputOrder: UDP requires received >= r and applied < q.
+    // TCP without r always applies. TCP *with* r discards superseded snapshots
+    // (0x33edd0) while still advancing received. A hold/move must never create
+    // a new dependency for later UDP motion. Only real edges advance the fence.
+    private fun sendNativeInput(json: JSONObject, route: NativeRoute): Long = synchronized(inputOrderLock) {
+        val target = writer ?: return@synchronized -1L
+        if (!isAuthenticated) return@synchronized -1L
+        val q = ++nextInputSeq
+        json.put("q", q)
+        if (route == NativeRoute.EDGE) {
+            udpTransport.retireFingerMotion()
+            val terminal = json.getString("msg").isEmpty()
+            if (!target.enqueue(YoseiWire.encodeControl(json), touchEnd = terminal, touchSeq = q)) {
+                return@synchronized -1L
+            }
+            lastReliableInputSeq = q
+            return@synchronized q
+        }
+        json.put("r", lastReliableInputSeq)
+        if (route != NativeRoute.REFRESH && udpTransport.sendInputDatagram(json)) {
+            if (route == NativeRoute.PROTECTED_MOTION) {
+                // Mac 3500 (+3cea8c/+33eda8): both transports compare q
+                // against applied for a packet WITH r. The first copy wins.
+                // Preserve q, r, ts and msg exactly. Never create a new fence.
+                target.enqueueFingerCopy(YoseiWire.encodeControl(json))
+            }
+            return@synchronized q
+        }
+        // Also the fallback when the datagram queue is saturated.
+        if (target.enqueueFingerMotion(YoseiWire.encodeControl(json))) q else -1L
     }
 
     /**
@@ -640,7 +803,9 @@ class YoseiSession(
             }
             lastReliableInputSeq = q
             val stamped = YoseiWire.appendInputSeqToJsonBytes(jsonBytes, seq = q)
-            enqueuePlaintext(YoseiWire.wrapControlBytes(stamped))
+            if (writer?.enqueue(YoseiWire.wrapControlBytes(stamped)) == true && !allowUdp) {
+                lastInputUs = System.nanoTime() / 1000L
+            }
         }
     }
 
@@ -648,6 +813,21 @@ class YoseiSession(
         if (!isAuthenticated) return
         val t = json.optString("t", "")
         when {
+            t == "spaces" -> {
+                // The gesture still travels on the ordered stream. Only local
+                // UDP retry deadlines change, never the host's tune or cadence.
+                val target = writer ?: return
+                if (target.enqueue(YoseiWire.encodeControl(json))) {
+                    val nowUs = System.nanoTime() / 1000L
+                    if (writer === target && udpActive.value && videoPath.value == VideoPath.UDP &&
+                        callbacks.visibleVideoStats() != null
+                    ) {
+                        val phase = json.optString("kind", "")
+                        if (phase != "cancel") lastInputUs = nowUs
+                        udpTransport.noteSwipe(phase, nowUs)
+                    }
+                }
+            }
             t == "hello" || t == "keys" -> {
                 synchronized(inputOrderLock) {
                     nextInputSeq = 0L
@@ -656,11 +836,19 @@ class YoseiSession(
                 }
             }
             YoseiWire.isOrderedInputControlType(t) -> {
+                // Serialize only real button downs with automatic raise. Never
+                // take stateLock under inputOrderLock or on a pointer move.
+                if (t == "pointer" && json.opt("kind") == "down") {
+                    synchronized(stateLock) { handoff?.pointerDown() }
+                }
                 synchronized(inputOrderLock) {
                     val q = ++nextInputSeq
                     lastReliableInputSeq = q
                     json.put("q", q)
-                    enqueuePlaintext(YoseiWire.encodeControl(json))
+                    val touchEnd = t == "fingers" && json.opt("msg") == ""
+                    if (writer?.enqueue(YoseiWire.encodeControl(json), touchEnd) == true &&
+                        (t == "scroll" || t == "magnify" || t == "pointer")
+                    ) lastInputUs = System.nanoTime() / 1000L
                 }
             }
             else -> enqueuePlaintext(YoseiWire.encodeControl(json))
@@ -678,6 +866,10 @@ class YoseiSession(
         if (padEnabledOnHost == enabled) return
         padEnabledOnHost = enabled
         sendControl(YoseiWire.buildPadEnableControl(enabled, model))
+    }
+
+    internal fun releaseGamepad() {
+        if (isAuthenticated && padEnabledOnHost) sendGamepadState(GamepadSnapshot())
     }
 
     fun sendGamepadState(snap: GamepadSnapshot) {
@@ -698,7 +890,7 @@ class YoseiSession(
 
     /**
      * Sends Cmd+V over the ordered TCP control stream so it is strictly serialized
-     * AFTER a preceding sendClipboardText / sendClipboardImage TCP frame.
+     * after the encoded item or its final chunk acknowledgement.
      */
     fun sendOrderedPasteCommand() {
         if (!isAuthenticated) return
@@ -706,59 +898,157 @@ class YoseiSession(
         sendControl(YoseiWire.buildKeyControl(app.yosei.pad.input.MacKeyMap.KVK_V, down = false, mods = app.yosei.pad.input.MacKeyMap.MOD_COMMAND))
     }
 
-    fun sendClipboardText(text: String, onComplete: (() -> Unit)? = null) {
-        if (!isAuthenticated || text.isEmpty()) return
-        clipboardTransfer.enqueueOutgoing(
-            encodedItem = YoseiWire.encodeClipboardText(text),
-            peerSupportsChunks = peerTakesClipboardChunks,
-            onComplete = onComplete
+    /** Payload preparation runs on IO. Bind both the data and its eventual paste to this connection. */
+    internal fun sendPreparedClip(gen: Long, item: ByteArray, onComplete: (() -> Unit)?): Boolean =
+        synchronized(stateLock) {
+            if (!isAuthenticated || writer == null || sessionGen.get() != gen ||
+                item.size !in 5..YoseiWire.CLIPBOARD_MAX_TOTAL_BYTES ||
+                item[0] != YoseiWire.TAG_CLIPBOARD_ITEM ||
+                (item[1] != YoseiWire.CLIPBOARD_TEXT && item[1] != YoseiWire.CLIPBOARD_IMAGE) ||
+                (!peerTakesClipboardChunks && item.size > 32 * 1024 * 1024 - 16)
+            ) return@synchronized false
+            clipboardTransfer.enqueueOutgoing(item, peerTakesClipboardChunks) {
+                if (isAuthenticated && sessionGen.get() == gen) onComplete?.invoke()
+            }
+            true
+        }
+
+    private fun createHandoff(gen: Long, outbound: SessionWriter): InitialDesktopHandoff {
+        fun active() = sessionGen.get() == gen && writer === outbound && isAuthenticated &&
+            _state.value is SessionState.Connected && currentDisplayConfig?.let(InitialDesktopHandoff::accepts) == true
+        return InitialDesktopHandoff(
+            now = { System.nanoTime() / 1_000_000L },
+            lastInput = { maxOf(lastInteractionMs, lastInputUs / 1_000L) },
+            inputBusy = { contactDown || overlayOpen || !windowFocused },
+            schedule = { ms, action ->
+                scope.launch(Dispatchers.Default) {
+                    delay(ms)
+                    synchronized(stateLock) {
+                        if (isActive && active()) action()
+                    }
+                }
+            },
+            send = { control ->
+                active() && !_unlockState.value.locked && videoPath.value != null &&
+                    callbacks.visibleVideoStats() != null &&
+                    outbound.enqueueOptional(YoseiWire.encodeControl(control))
+            },
+            publish = { _macWindows.value = it },
+            busy = { _readingWindows.value = it },
+            trace = { Log.i(TAG, "Test30 handoff: $it") },
+            lastVideoAt = { lastAcceptedVideoMs }
         )
     }
 
-    fun sendClipboardImage(
-        pngBytes: ByteArray,
-        name: String = "image.png",
-        onComplete: (() -> Unit)? = null
-    ) {
-        if (!isAuthenticated || pngBytes.isEmpty()) return
-        clipboardTransfer.enqueueOutgoing(
-            encodedItem = YoseiWire.encodeClipboardImage(pngBytes, name),
-            peerSupportsChunks = peerTakesClipboardChunks,
-            onComplete = onComplete
-        )
+    private fun hasPicker() = handoff?.supported == true &&
+        currentDisplayConfig?.let(InitialDesktopHandoff::accepts) == true
+
+    internal fun noteInteraction() {
+        lastInteractionMs = System.nanoTime() / 1_000_000L
     }
 
-    fun requestAppsAndWindows() {
+    // Written by Main. Publish idle time before releasing a hold. Never take
+    // stateLock on MOVE or gate explicit window picker actions on these flags.
+    internal fun handoffContact(down: Boolean) {
+        if (!down) noteInteraction()
+        contactDown = down
+    }
+
+    internal fun handoffOverlay(open: Boolean) {
+        if (!open && overlayOpen) noteInteraction()
+        overlayOpen = open
+    }
+
+    internal fun handoffFocus(focused: Boolean) {
+        if (focused) noteInteraction()
+        windowFocused = focused
+        if (!focused) contactDown = false
+    }
+
+    internal fun suspendHandoff(reason: String) = synchronized(stateLock) { handoff?.stop(reason) }
+
+    private fun refreshSessionApps(gen: Long) = synchronized(stateLock) {
+        if (sessionGen.get() != gen || !isAuthenticated) return@synchronized
+        if (hasPicker() && handoff?.deferAppWarmup() == true) return@synchronized
+        requestAppsAndWindows()
+    }
+
+    private fun requestAppsAndWindows() {
         sendControl(YoseiWire.buildAppsListControl())
-        sendControl(YoseiWire.buildWindowsListControl())
+        if (synchronized(stateLock) { !hasPicker() }) sendControl(YoseiWire.buildWindowsListControl())
+    }
+
+    // Only 3497's private screen needs a picker in place of windows/bring (busy).
+    // Keep the same bulk action for Beside and the old host path.
+    internal fun openMacWindows(fromPanel: Boolean): Boolean = synchronized(stateLock) {
+        val current = handoff
+        if (current != null && hasPicker()) {
+            noteInteraction()
+            _macWindows.value = emptyList()
+            current.openPicker()
+            true
+        } else if (fromPanel) {
+            bringWindowHere(null)
+            false
+        } else {
+            requestAppsAndWindows()
+            true
+        }
+    }
+
+    internal fun dismissMacWindows() = synchronized(stateLock) { handoff?.closePicker() }
+
+    internal fun chooseMacWindow(item: MacWindowItem): Unit = synchronized(stateLock) {
+        if (item.targeted) handoff?.choose(item)
+        else if (!hasPicker() && _macWindows.value.any { it === item }) bringWindowHere(item.id)
     }
 
     fun activateMacApp(bundleId: String) {
+        noteInteraction()
+        synchronized(stateLock) { handoff?.manualWindow() }
         sendControl(YoseiWire.buildActivateAppControl(bundleId))
+        val gen = sessionGen.get()
         scope.launch {
             delay(350L)
-            sendControl(YoseiWire.buildAppsListControl())
+            if (sessionGen.get() == gen) sendControl(YoseiWire.buildAppsListControl())
         }
     }
 
     fun bringWindowHere(windowId: Int? = null) {
+        noteInteraction()
+        synchronized(stateLock) { handoff?.manualWindow() }
         sendControl(YoseiWire.buildBringWindowControl(windowId))
+        val gen = sessionGen.get()
         scope.launch {
             delay(350L)
-            sendControl(YoseiWire.buildWindowsListControl())
+            if (sessionGen.get() == gen) sendControl(YoseiWire.buildWindowsListControl())
         }
     }
 
     fun setScreenMode(beside: Boolean) {
-        _screensBeside.value = beside
-        currentDisplayConfig = currentDisplayConfig?.copy(beside = beside)
+        synchronized(stateLock) {
+            handoff?.stop("screen-mode")
+            _screensBeside.value = beside
+            currentDisplayConfig = currentDisplayConfig?.copy(beside = beside)
+        }
         sendControl(YoseiWire.buildScreensControl(beside))
     }
 
-    fun setQualityMode(mode: QualityMode) {
+    internal fun setPicture(gen: Long, mac: String, profile: PictureProfile) = synchronized(stateLock) {
+        val cfg = currentDisplayConfig ?: return@synchronized
+        if (gen != sessionGen.get() || !isAuthenticated || intentionalDisconnect ||
+            cfg.sessionMode != SessionMode.DESKTOP || mac.isBlank() ||
+            desktopFeatures.state.value.pictureKey != mac
+        ) return@synchronized
+        _lowDataActive.value = profile.mode == PictureMode.LOW
+        currentDisplayConfig = cfg.copy(qualityMode = profile.dataMode)
+        bitrateTrial?.setPicture(profile)
+    }
+
+    fun setQualityMode(mode: QualityMode) = synchronized(stateLock) {
         _lowDataActive.value = (mode == QualityMode.LOW_DATA)
         currentDisplayConfig = currentDisplayConfig?.copy(qualityMode = mode)
-        sendControl(YoseiWire.buildVideoQualityControl(mode))
+        bitrateTrial?.setQuality(mode) ?: sendControl(YoseiWire.buildVideoQualityControl(mode))
     }
 
     fun setAudioDestination(dest: AudioDestination) {
@@ -779,6 +1069,8 @@ class YoseiSession(
     }
 
     fun toggleSystemEdge(edge: String, action: String = "toggle") {
+        noteInteraction()
+        if (edge == "dock") synchronized(stateLock) { handoff?.manualEdge() }
         sendControl(YoseiWire.buildScreenEdgeControl(edge, action))
     }
 
@@ -807,8 +1099,29 @@ class YoseiSession(
         }
     }
 
+    fun refreshDownlink() {
+        if (isAuthenticated) udpTransport.refreshDownlink()
+    }
+
     fun requestKeyframe() {
-        sendControl(YoseiWire.buildKeyframeRequest())
+        enqueueKeyframeRequest()
+    }
+
+    private fun enqueueKeyframeRequest(
+        udpLoss: Boolean = false, expected: SessionWriter? = writer,
+        written: ((Long) -> Unit)? = null
+    ): Boolean {
+        val outbound = expected ?: return false
+        if (!isAuthenticated) return false
+        val queued = synchronized(videoDispatchLock) {
+            if (writer !== outbound || !isAuthenticated || intentionalDisconnect) return@synchronized false
+            videoGate.queueKeyframeRequest(System.nanoTime()) {
+                val frame = YoseiWire.encodeControl(YoseiWire.buildKeyframeRequest(udpLoss))
+                if (written != null) outbound.enqueueKeyframe(frame, written) else outbound.enqueue(frame)
+            }
+        }
+        if (queued) udpTransport.clearLastRepair()
+        return queued
     }
 
     fun requestMacBuiltInSignIn() {
@@ -911,59 +1224,39 @@ class YoseiSession(
         )
     }
 
+    internal fun pendingDisconnect(): Job? = closingWriter
+
     fun disconnect() {
-        val nextGen = sessionGen.incrementAndGet()
-        intentionalDisconnect = true
-        val wasAuthed = isAuthenticated
-        val activeSock: Socket?
-        val activeCipher: NoiseCipher?
-        synchronized(stateLock) {
-            activeSock = socket
-            activeCipher = sendCipher
-            socket = null
-            sendCipher = null
+        awayCheck.stop()
+        val nextGen = synchronized(stateLock) {
+            nativeTouch.reset()
+            intentionalDisconnect = true
+            sessionGen.incrementAndGet()
         }
-        _state.value = SessionState.Idle
-        isAuthenticated = false
-        padEnabledOnHost = false
+        cleanupSocket(expectedGen = nextGen, requestBye = true)
         resetInputOrder()
-        if (wasAuthed && activeSock != null && !activeSock.isClosed && activeCipher != null) {
-            // Flush graceful "bye" frame asynchronously before closing so Main Thread never blocks
-            scope.launch(Dispatchers.IO) {
-                try {
-                    val bye = YoseiWire.encodeControl(YoseiWire.buildByeControl())
-                    val enc = activeCipher.encrypt(bye)
-                    val out = DataOutputStream(BufferedOutputStream(activeSock.getOutputStream(), 1024))
-                    YoseiWire.writeFrame(out, enc)
-                } catch (_: Exception) {
-                } finally {
-                    try { activeSock.close() } catch (_: Exception) {}
-                }
-            }
-        } else {
-            try { activeSock?.close() } catch (_: Exception) {}
-        }
-        cleanupSocket(expectedGen = nextGen)
+        _state.value = SessionState.Idle
     }
 
     private fun enqueuePlaintext(plain: ByteArray) {
-        if (plain.isEmpty()) return
-        val q = activeOutboundQueue ?: return
-        if (q.remainingCapacity() == 0) {
-            q.poll()
-        }
-        q.offer(plain)
+        writer?.enqueue(plain)
     }
 
     private fun handleDecryptedMessage(plain: ByteArray, gen: Long): Boolean {
         if (sessionGen.get() != gen) return false
+        // One complete, authenticated TCP message. The JPEG includes the original
+        // type byte and a UInt16 length for its JSON only, not for the full frame.
+        if (desktopFeatures.wallpaper.dispatchBinary(gen, plain)) return true
         when (plain[0]) {
             YoseiWire.TAG_AUTH -> return handleAuthMessage(plain, 1, plain.size - 1, gen)
             YoseiWire.TAG_VIDEO_PARAM_SETS -> {
                 val sets = YoseiWire.decodeVideoParamSets(plain)
                 if (sets.isNotEmpty()) {
                     lastTcpParamSets = sets
-                    if (!udpTransport.hasDeliveredVideoFrame()) {
+                    // With two encoders the following frame identifies which decoder
+                    // owns these sets. Bind it to that keyframe instead of priming motion.
+                    if (!udpTransport.hasDeliveredVideoFrame() &&
+                        !(receiver.separate && currentDisplayConfig?.udpEnabled == true && gen == nativeViewerGen)) {
                         Log.i(TAG, "Received ${sets.size} HEVC parameter sets (${plain.size}B)")
                         callbacks.onVideoParamSets(sets)
                     }
@@ -976,7 +1269,11 @@ class YoseiSession(
                     } else {
                         frame
                     }
-                    dispatchVideoFrame(VideoPath.TCP, bound)
+                    // +3fac64 and +3fae38: TCP flag 02 is set only for negotiated
+                    // stillsApart. A separate still must not switch UDP back to TCP.
+                    if (bound.still && receiver.separate && currentDisplayConfig?.udpEnabled == true) {
+                        deliverStill(gen, StillPicture(bound, bands = false, final = true))
+                    } else dispatchVideoFrame(VideoPath.TCP, bound)
                 }
             }
             YoseiWire.TAG_AUDIO_PACKET -> {
@@ -987,9 +1284,13 @@ class YoseiSession(
                 dispatchClipboardItem(item)
             }
             YoseiWire.TAG_CLIPBOARD_CHUNK -> {
-                clipboardTransfer.onChunkPacket(plain)
+                // Serialize outgoing ACK completion and ordered paste against reset and new submissions.
+                if (plain.getOrNull(1) == YoseiWire.CLIPBOARD_CHUNK_ACK) synchronized(stateLock) {
+                    if (sessionGen.get() == gen && isAuthenticated) clipboardTransfer.onChunkPacket(plain)
+                } else clipboardTransfer.onChunkPacket(plain)
             }
-            YoseiWire.TAG_CONTROL -> return handleControlMessage(plain, 1, plain.size - 1)
+            YoseiWire.TAG_CONTROL -> return handleControlMessage(plain, 1, plain.size - 1, gen)
+            else -> desktopFeatures.wallpaper.unknownBinary(gen, plain[0], plain.size)
         }
         return true
     }
@@ -1104,33 +1405,46 @@ class YoseiSession(
                 pairingFallbackJob?.cancel()
                 pairingFallbackJob = null
                 val split = splitResult
-                if (split != null) {
-                    pairingStore.savePairedMac(
-                        remoteStaticKey = split.remoteStaticKey,
-                        name = currentMacName,
+                synchronized(stateLock) {
+                    if (sessionGen.get() != gen) return false
+                    // A separate VPN endpoint must never overwrite the saved LAN address.
+                    if (split != null && boundVpn == null) {
+                        pairingStore.savePairedMac(
+                            remoteStaticKey = split.remoteStaticKey,
+                            name = currentMacName,
+                            host = currentHost,
+                            port = currentPort
+                        )
+                    }
+                    isAuthenticated = true
+                    if (split != null) {
+                        desktopFeatures.start(gen, Base64.encodeToString(split.remoteStaticKey, Base64.NO_WRAP))
+                    }
+                    activeCPace = null
+                    val key = desktopFeatures.state.value.pictureKey
+                    val plan = currentDisplayConfig?.let { SessionDisplayPlan(it.forPairing(key, pairedDisplays)) }
+                    pairedDisplays = emptyMap()
+                    displayPlan = plan
+                    val cfg = plan?.initial
+                    currentDisplayConfig = cfg
+                    val mode = cfg?.sessionMode ?: SessionMode.DESKTOP
+                    val immediateReady = mode != SessionMode.DESKTOP
+                    _state.value = SessionState.Connected(
+                        macName = currentMacName,
                         host = currentHost,
-                        port = currentPort
+                        port = currentPort,
+                        sessionMode = mode,
+                        firstFrameReceived = immediateReady,
+                        progress = lastProgress?.copy(screenStartAtMs = System.currentTimeMillis())
                     )
+                    if (cfg != null) sendHello(cfg)
+                    startPingLoop(gen)
                 }
-                isAuthenticated = true
-                activeCPace = null
-                val cfg = currentDisplayConfig
-                val mode = cfg?.sessionMode ?: SessionMode.DESKTOP
-                val immediateReady = mode != SessionMode.DESKTOP
-                _state.value = SessionState.Connected(
-                    macName = currentMacName,
-                    host = currentHost,
-                    port = currentPort,
-                    sessionMode = mode,
-                    firstFrameReceived = immediateReady,
-                    progress = lastProgress?.copy(screenStartAtMs = System.currentTimeMillis())
-                )
-                if (cfg != null) sendHello(cfg)
-                startPingLoop(gen)
                 // Query Mac lock-screen & native unlock/1 state immediately upon auth
                 if (split != null) {
                     val macKeyB64 = Base64.encodeToString(split.remoteStaticKey, Base64.NO_WRAP)
                     val localReady = unlockStore?.hasUnlockCredential(macKeyB64) == true
+                    if (sessionGen.get() != gen) return false
                     autoUnlockAttemptedForLockCycle = false
                     _unlockState.value = MacUnlockSessionState(
                         macKeyBase64 = macKeyB64,
@@ -1141,8 +1455,8 @@ class YoseiSession(
                 // Request initial Mac app list and window state
                 scope.launch {
                     delay(800L)
-                    if (isAuthenticated) {
-                        requestAppsAndWindows()
+                    if (sessionGen.get() == gen && isAuthenticated) {
+                        refreshSessionApps(gen)
                         sendControl(YoseiWire.buildAgentLogRequest())
                     }
                 }
@@ -1153,22 +1467,51 @@ class YoseiSession(
                 val reason = json.optString("msg", "").ifBlank {
                     json.optString("reason", "").ifBlank { "Mac 拒绝了连接请求（请检查 Mac 上 Yosei 是否正在被其它设备占用，或在 Mac 菜单栏 Yosei 中允许新设备配对）" }
                 }
-                _state.value = SessionState.Error(reason)
+                _state.value = SessionState.Error(reason, ConnectionChecks(
+                    currentPort, false, true, true, false, false, currentDisplayConfig?.sessionMode ?: SessionMode.DESKTOP
+                ))
                 return false
             }
         }
         return true
     }
 
-    private fun handleControlMessage(buf: ByteArray, offset: Int, length: Int): Boolean {
+    private fun handleControlMessage(buf: ByteArray, offset: Int, length: Int, gen: Long): Boolean {
         val json = try {
             JSONObject(String(buf, offset, length, Charsets.UTF_8))
         } catch (_: Exception) {
             return true
         }
         when (val t = json.optString("t", "")) {
+            "lid", "lockDelays", "wallpaper", "timing" -> desktopFeatures.receive(gen, json)
+            "wallpaperMeta" -> synchronized(stateLock) {
+                if (sessionGen.get() != gen || !isAuthenticated) return true
+                // Use the authenticated announcement itself, never a cached picture,
+                // USB import, thumbnail selection or a delayed binary image.
+                val event = desktopFeatures.receive(gen, json)
+                currentDisplayConfig?.let { handoff?.wallpaper(event, it) }
+            }
+            "display" -> synchronized(stateLock) {
+                if (sessionGen.get() != gen || !isAuthenticated) return true
+                desktopFeatures.receive(gen, json)
+                currentDisplayConfig?.let { handoff?.display(json, it) }
+            }
+            "touchScreen" -> nativeTouch.acknowledge(gen, json.opt("down"))
             "hostInfo" -> {
                 Log.i(TAG, "Host version=${json.optString("appVersion")}, UDP port=${json.optInt("udp", 0)}")
+                synchronized(stateLock) {
+                    if (sessionGen.get() != gen) return false
+                    if (json.has("appVersion")) {
+                        val supported = supportsNativeViewer(json.optString("appVersion"), json.optString("appBuild"))
+                        nativeViewerGen = if (supported) gen else -1L
+                        nativeTouch.host(gen, supported)
+                        desktopFeatures.pictureVersion(gen, supported,
+                            supportsSessionRefresh(json.optString("appVersion"), json.optString("appBuild")))
+                        bitrateTrial?.onHostInfo(json.optString("appVersion"), json.optString("appBuild"))
+                        handoff?.host(json.optString("appVersion"), json.optString("appBuild"))
+                        desktopFeatures.wallpaper.hostInfo(gen, json.optString("appVersion"), json.optString("appBuild"))
+                    }
+                }
                 val cur = _state.value
                 if (cur is SessionState.Connected) {
                     _state.value = cur.copy(
@@ -1182,7 +1525,7 @@ class YoseiSession(
                 val split = splitResult
                 val cfg = currentDisplayConfig
                 if (udpPort > 0 && split != null && cfg?.udpEnabled == true) {
-                    startUdpPath(udpPort = udpPort, token = token, datagramSecret = split.datagramSecret)
+                    startUdpPath(gen = gen, udpPort = udpPort, token = token, datagramSecret = split.datagramSecret)
                 }
             }
             "udp" -> {
@@ -1200,6 +1543,7 @@ class YoseiSession(
                 val cfg = currentDisplayConfig
                 if (udpPort > 0 && split != null && cfg?.udpEnabled == true) {
                     startUdpPath(
+                        gen = gen,
                         udpPort = udpPort,
                         token = token,
                         datagramSecret = split.datagramSecret,
@@ -1240,10 +1584,17 @@ class YoseiSession(
                 if (t0 > 0L) {
                     val nowMicros = System.nanoTime() / 1000L
                     val rttMs = ((nowMicros - t0).coerceAtLeast(0L) / 1000L).toInt()
-                    val cur = _state.value
-                    if (cur is SessionState.Connected) {
-                        udpTransport.updateRoundTripTime(rttMs)
-                        _state.value = cur.copy(rttMs = rttMs)
+                    synchronized(stateLock) {
+                        if (sessionGen.get() != gen) return false
+                        if (!isAuthenticated) return true
+                        if (checks.consume(gen, t0, nowMicros)) return true
+                        val cur = _state.value
+                        if (cur is SessionState.Connected) {
+                            udpTransport.updateRoundTripTime(rttMs)
+                            _state.value = cur.copy(rttMs = rttMs)
+                            sampleVideoRecovery(rttMs)
+                            handoff?.onHostReply()
+                        }
                     }
                 }
             }
@@ -1272,9 +1623,26 @@ class YoseiSession(
                     hotSpotY = hy
                 )
             }
-            "apps" -> parseAppsList(json)
-            "windows" -> parseWindowsList(json)
-            "screenEdgeState" -> {
+            "apps" -> parseAppsList(json, gen)
+            "appWindows" -> {
+                if (synchronized(stateLock) { hasPicker() }) {
+                    val reply = AppWindowReply.parse(json)
+                    synchronized(stateLock) {
+                        if (sessionGen.get() != gen || !isAuthenticated) return true
+                        when {
+                            reply != null -> handoff?.windows(reply)
+                            json.opt("kind") == "raiseFailed" -> handoff?.raiseFailed(json)
+                            json.opt("kind") == "list" -> Log.d(TAG, "Test30 handoff: window invalid-list")
+                        }
+                    }
+                } else {
+                    parseWindowsList(json, gen)
+                }
+            }
+            "windows" -> parseWindowsList(json, gen)
+            "screenEdgeState" -> synchronized(stateLock) {
+                if (sessionGen.get() != gen || !isAuthenticated) return true
+                handoff?.edges(json.optJSONObject("edgeState"))
                 val es = json.optJSONObject("edgeState") ?: json
                 _edgeState.value = SystemEdgeState(
                     menuBarVisible = es.optBoolean("menuBarVisible", true),
@@ -1309,13 +1677,15 @@ class YoseiSession(
                     _audioDestination.value = AudioDestination.fromWire(destStr)
                 }
             }
-            "screens", "screensBeside" -> {
+            "screens", "screensBeside" -> synchronized(stateLock) {
+                if (sessionGen.get() != gen || !isAuthenticated) return true
                 val beside = when {
                     json.has("beside") -> json.optBoolean("beside", _screensBeside.value)
                     json.optString("kind", "") == "beside" -> true
                     json.optString("kind", "") == "only" -> false
                     else -> _screensBeside.value
                 }
+                if (beside) handoff?.stop("host-beside")
                 _screensBeside.value = beside
                 currentDisplayConfig = currentDisplayConfig?.copy(beside = beside)
             }
@@ -1329,7 +1699,11 @@ class YoseiSession(
                     json.has("v") -> json.optInt("v", 0) != 0
                     else -> false
                 }
-                _lowDataActive.value = low
+                synchronized(stateLock) {
+                    if (sessionGen.get() != gen) return false
+                    _lowDataActive.value = low
+                    bitrateTrial?.onLowData(low)
+                }
             }
             "media" -> {
                 val vol = when {
@@ -1353,10 +1727,13 @@ class YoseiSession(
                 }
                 _macTextFieldFocused.value = focused
             }
-            "appWindows" -> parseWindowsList(json)
-            "unlock" -> handleUnlockControl(json)
+            "unlock" -> handleUnlockControl(json, gen)
             "bye" -> {
-                _state.value = SessionState.Error(json.optString("msg", "Mac 端已结束会话"))
+                synchronized(stateLock) {
+                    if (sessionGen.get() == gen) {
+                        _state.value = SessionState.Error(json.optString("msg", "Mac 端已结束会话"))
+                    }
+                }
                 return false
             }
             else -> Log.v(TAG, "Control received: t=$t")
@@ -1364,17 +1741,21 @@ class YoseiSession(
         return true
     }
 
-    private fun handleUnlockControl(json: JSONObject) {
+    private fun handleUnlockControl(json: JSONObject, gen: Long) {
         val kind = json.optString("kind", "")
         val msg = json.optString("msg", "")
         val split = splitResult ?: return
         val macKeyB64 = Base64.encodeToString(split.remoteStaticKey, Base64.NO_WRAP)
-        val gen = sessionGen.get()
         Log.i(TAG, "Unlock control received: kind=$kind")
 
         when (kind) {
             "state" -> {
                 val parsed = YoseiWire.parseUnlockState(msg) ?: return
+                synchronized(stateLock) {
+                    if (sessionGen.get() != gen || !isAuthenticated) return
+                    handoff?.lock(parsed.reportedLock)
+                }
+                desktopFeatures.wallpaper.setLocked(gen, parsed.locked)
                 val prev = _unlockState.value
                 var localReady = unlockStore?.hasUnlockCredential(macKeyB64) == true
                 if (!parsed.setUp && localReady && prev.phase != MacUnlockPhase.SETTING_UP) {
@@ -1411,9 +1792,7 @@ class YoseiSession(
                     // Mac just transitioned from locked -> unlocked: refresh apps/windows list
                     scope.launch {
                         delay(700L)
-                        if (sessionGen.get() == gen && isAuthenticated) {
-                            requestAppsAndWindows()
-                        }
+                        refreshSessionApps(gen)
                     }
                 } else {
                     maybeScheduleAutoUnlock(gen, next)
@@ -1609,7 +1988,7 @@ class YoseiSession(
         }
     }
 
-    private fun parseAppsList(json: JSONObject) {
+    private fun parseAppsList(json: JSONObject, gen: Long) {
         val raw = json.optString("msg", "")
         if (raw.isBlank()) return
         try {
@@ -1628,20 +2007,24 @@ class YoseiSession(
                     } else null
                     add(
                         MacAppItem(
-                            bundleId = o.optString("bundle", ""),
+                            bundleId = o.opt("bundle") as? String ?: "",
                             name = o.optString("name", "App"),
                             icon = bmp,
-                            isFront = o.optBoolean("front", false)
+                            isFront = o.opt("front") == true
                         )
                     )
                 }
             }
-            _macApps.value = list
+            synchronized(stateLock) {
+                if (sessionGen.get() != gen || !isAuthenticated) return
+                _macApps.value = list
+                if (json.opt("kind") == "list") handoff?.apps(list)
+            }
         } catch (_: Exception) {
         }
     }
 
-    private fun parseWindowsList(json: JSONObject) {
+    private fun parseWindowsList(json: JSONObject, gen: Long) {
         val raw = json.optString("msg", "")
         if (raw.isBlank()) return
         try {
@@ -1661,7 +2044,9 @@ class YoseiSession(
                     )
                 }
             }
-            _macWindows.value = list
+            synchronized(stateLock) {
+                if (sessionGen.get() == gen && isAuthenticated && !hasPicker()) _macWindows.value = list
+            }
         } catch (_: Exception) {
         }
     }
@@ -1722,37 +2107,108 @@ class YoseiSession(
     }
 
     private fun sendHello(cfg: DisplayConfig) {
-        val hello = YoseiWire.buildHelloControl(
-            widthPoints = cfg.widthPoints,
-            heightPoints = cfg.heightPoints,
-            scale = cfg.scale,
-            hz = cfg.hz,
-            deviceName = deviceName,
-            modelName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-            beside = cfg.beside,
-            audioEnabled = cfg.audioEnabled,
-            udpEnabled = cfg.udpEnabled,
-            qualityMode = cfg.qualityMode,
-            sessionMode = cfg.sessionMode
-        )
+        val hello = cfg.hello(deviceName, "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+        desktopFeatures.wallpaper.configureHello(hello, cfg.sessionMode == SessionMode.DESKTOP)
+        InitialDesktopHandoff.advertise(hello)
+        receiver.advertise(hello)
+        val gen = sessionGen.get()
+        nativeTouch.hello(gen, hello, cfg.sessionMode == SessionMode.DESKTOP)
+        nativeTouch.host(gen, nativeViewerGen == gen)
+        traceDisplayRequest(cfg, "hello")
         sendControl(hello)
+    }
+
+    private fun traceDisplayRequest(config: DisplayConfig, kind: String) {
+        if (config.sessionMode != SessionMode.DESKTOP) return
+        val scale = config.scale.toInt()
+        val pixels = MacDisplayMode.pixels(config.widthPoints, config.heightPoints, scale)
+        Log.i("YoseiDisplay", "Test32 $kind ${config.widthPoints}x${config.heightPoints} @${scale}x " +
+            "requestedHz=${config.hz} pixels=$pixels")
     }
 
     private data class OpenedTcpSocket(
         val socket: Socket,
         val resolvedHost: String,
-        val tcpBridgePort: Int
+        val tcpBridgePort: Int,
+        val vpn: android.net.Network? = null
     )
+
+    // Called under stateLock from the authenticated reader, never on the
+    // decoder or UDP thread. No extra timers, probes or frame copies.
+    private fun sampleVideoRecovery(rttMs: Int) {
+        val trial = bitrateTrial ?: return
+        val canvas = currentDisplayConfig ?: return
+        if (canvas.sessionMode == SessionMode.DESKTOP && isAuthenticated) trial.retryPicture()
+        val outbound = writer ?: return
+        val repairUs = udpTransport.lastRepairMicros
+        val stats = if (udpActive.value && videoPath.value == VideoPath.UDP &&
+            !_lowDataActive.value && (canvas.hz == 60 || canvas.hz == 120)
+        ) callbacks.visibleVideoStats() else null
+        val nowUs = System.nanoTime() / 1000L
+        val input = lastInputUs.takeUnless { it == Long.MIN_VALUE }
+        val restartingBlocked = udpTransport.swiping(nowUs)
+        trial.sample(repairUs, rttMs, canvas, stats, input, restartingBlocked) { tune ->
+            val current = callbacks.visibleVideoStats()
+            val queued = current != null && current.isReducedFor(canvas) &&
+                udpActive.value && videoPath.value == VideoPath.UDP && repairUs == udpTransport.lastRepairMicros &&
+                !udpTransport.swiping(System.nanoTime() / 1000L) &&
+                outbound.enqueueIfIdle(YoseiWire.encodeControl(tune))
+            if (queued && current != null) {
+                Log.i(TAG, "Test30 UDP recovery: queued canvasHz=${canvas.hz} targetKbps=${tune.getInt("kbps")} " +
+                    "${current.width}x${current.height} fps=${current.fps} " +
+                    "kbps=${(current.bitrateMbps * 1000).toInt()} rttMs=$rttMs")
+            }
+            queued
+        }
+    }
 
     private fun startPingLoop(gen: Long) {
         pingJob?.cancel()
         pingJob = scope.launch(Dispatchers.IO) {
             while (isActive && isAuthenticated && sessionGen.get() == gen) {
-                val t0 = System.nanoTime() / 1000L
-                sendControl(YoseiWire.buildPingControl(t0))
+                synchronized(stateLock) {
+                    if (sessionGen.get() == gen && isAuthenticated && !intentionalDisconnect) {
+                        val t0 = SessionChecks.periodicTimestamp(System.nanoTime() / 1000L)
+                        sendControl(YoseiWire.buildPingControl(t0))
+                    }
+                }
                 delay(2000L)
             }
         }
+    }
+
+    /** Explicit system VPN only. Do not probe or fall back to built-in Tailscale or a LAN socket.
+     * All DNS and connects run in the cancellable connection worker. UDP uses this exact peer IP. */
+    private fun openSystemVpn(host: String, port: Int, gen: Long): OpenedTcpSocket {
+        fun checkCurrent() {
+            if (sessionGen.get() != gen || intentionalDisconnect) throw IOException("VPN 连接已取消。")
+        }
+        checkCurrent()
+        val vpn = systemVpn() ?: throw IOException("请先连接独立 Tailscale 或系统 VPN，并允许 Yosei-Mi 使用它。")
+        checkCurrent()
+        val candidates = vpn.getAllByName(host).filterNot {
+            it.isAnyLocalAddress || it.isLoopbackAddress || it.isMulticastAddress
+        }
+        checkCurrent()
+        var last: IOException? = null
+        for (address in candidates.take(2)) {
+            checkCurrent()
+            if (systemVpn() != vpn) throw IOException("系统 VPN 已切换，请检查连接。")
+            val sock = vpn.socketFactory.createSocket()
+            try {
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.connect(InetSocketAddress(address, port), 8_000)
+                checkCurrent()
+                if (systemVpn() != vpn) throw IOException("系统 VPN 已切换，请重新连接。")
+                return OpenedTcpSocket(sock, address.hostAddress ?: throw IOException("无效的 VPN 地址。"), -1, vpn)
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                if (e !is IOException) throw e
+                last = e
+            }
+        }
+        throw last ?: IOException("请检查专用 VPN 地址。")
     }
 
     private fun openTcpWithFailover(
@@ -1831,95 +2287,130 @@ class YoseiSession(
     }
 
     private fun startUdpPath(
+        gen: Long,
         udpPort: Int,
         token: Int,
         datagramSecret: ByteArray,
         downlinkProof: Boolean = false
     ) {
         val tm = tailnetManager
-        if (_usingBuiltInTailnet.value && tm != null && tm.status.value.state == BuiltInTailnetState.RUNNING) {
-            if (activeUdpBridgePort > 0) {
-                tm.closeUdpBridge(activeUdpBridgePort)
-                activeUdpBridgePort = -1
-            }
-            val localUdpPort = tm.openUdpBridge(currentHost, udpPort)
-            if (localUdpPort > 0) {
-                activeUdpBridgePort = localUdpPort
+        val host: String
+        val viaBridge: Boolean
+        synchronized(stateLock) {
+            if (sessionGen.get() != gen || !isAuthenticated) return
+            host = currentHost
+            viaBridge = _usingBuiltInTailnet.value && tm?.status?.value?.state == BuiltInTailnetState.RUNNING
+        }
+        // A tsnet dial may finish after a disconnect or reconnect. Never hold the
+        // session lock while dialing, or publish its result to a different session.
+        val port = if (viaBridge) tm?.openUdpBridge(host, udpPort) ?: -1 else -1
+        val obsoletePort = synchronized(stateLock) {
+            if (sessionGen.get() != gen || !isAuthenticated) {
+                port
+            } else {
+                val previous = activeUdpBridgePort
+                activeUdpBridgePort = port
+                val outbound = writer
+                fun feedbackActive(): Boolean {
+                    val cfg = currentDisplayConfig
+                    return nativeViewerGen == gen && sessionGen.get() == gen && isAuthenticated &&
+                        !intentionalDisconnect && writer === outbound && cfg?.sessionMode == SessionMode.DESKTOP &&
+                        cfg.udpEnabled && udpActive.value && videoPath.value == VideoPath.UDP
+                }
+                val network = boundVpn
                 udpTransport.start(
-                    host = "127.0.0.1",
-                    udpPort = localUdpPort,
+                    bindNetwork = network?.let { vpn -> { sock -> vpn.bindSocket(sock) } },
+                    host = if (port > 0) "127.0.0.1" else host,
+                    udpPort = if (port > 0) port else udpPort,
                     datagramSecret = datagramSecret,
                     sessionToken = token,
-                    downlinkProof = downlinkProof
+                    downlinkProof = downlinkProof,
+                    feedbackActive = ::feedbackActive,
+                    tailnet = activeIsTailscale,
+                    onKeyframeNeeded = { loss, written ->
+                        val verified = feedbackActive()
+                        sessionGen.get() == gen && !intentionalDisconnect && writer === outbound &&
+                            enqueueKeyframeRequest(loss && verified, outbound,
+                                if (verified && activeIsTailscale) written else null)
+                    },
+                    onStill = if (!receiver.separate) null else { picture ->
+                        deliverStill(gen, picture)
+                    },
+                    sendFeedback = { report ->
+                        feedbackActive() && outbound?.enqueueFeedback(YoseiWire.encodeControl(report)) == true
+                    }
                 )
-                return
+                previous
             }
         }
-        udpTransport.start(
-            host = currentHost,
-            udpPort = udpPort,
-            datagramSecret = datagramSecret,
-            sessionToken = token,
-            downlinkProof = downlinkProof
-        )
+        if (obsoletePort > 0) tm?.closeUdpBridge(obsoletePort)
     }
 
-    private fun cleanupSocket(expectedGen: Long? = null) {
+    private fun cleanupSocket(expectedGen: Long, requestBye: Boolean = false) {
         val sockToClose: Socket?
-        val queueToWake: LinkedBlockingQueue<ByteArray>?
         val udpBridgeToClose: Int
-        val tcpBridgeToClose: Int
         synchronized(stateLock) {
-            if (expectedGen != null && sessionGen.get() != expectedGen) {
-                return
-            }
+            if (sessionGen.get() != expectedGen) return
+            nativeTouch.reset()
+            nativeViewerGen = -1L
+            handoff?.stop()
+            handoff = null
+            writer?.let { closingWriter = it.finish(graceful = requestBye && isAuthenticated) }
+            writer = null
+            bitrateTrial = null
+            lastInputUs = Long.MIN_VALUE
+            udpTransport.setRecoveryHz(null)
+            isAuthenticated = false
+            displayPlan = null
+            boundVpn = null
+            pairedDisplays = emptyMap()
+            desktopFeatures.reset()
             pairingFallbackJob?.cancel()
             pairingFallbackJob = null
             autoUnlockDelayJob?.cancel()
             autoUnlockDelayJob = null
             pingJob?.cancel()
             pingJob = null
-            queueToWake = activeOutboundQueue
-            activeOutboundQueue = null
-            writerJob?.cancel()
-            writerJob = null
+            checks.reset()
             readerJob?.cancel()
             readerJob = null
             sockToClose = socket
             socket = null
-            sendCipher = null
             splitResult = null
             activeCPace = null
             padEnabledOnHost = false
             udpBridgeToClose = activeUdpBridgePort
             activeUdpBridgePort = -1
-            tcpBridgeToClose = activeTcpBridgePort
-            activeTcpBridgePort = -1
+            udpTransport.stop()
+            synchronized(videoDispatchLock) {
+                videoGate.reset()
+                lastAcceptedVideoMs = Long.MIN_VALUE
+            }
+            _usingBuiltInTailnet.value = false
+            autoUnlockAttemptedForLockCycle = false
+            pendingEnableAwayAfterSetup = false
+            _unlockState.value = MacUnlockSessionState()
+            clipboardTransfer.reset()
         }
-        if (queueToWake != null) {
-            queueToWake.clear()
-            queueToWake.offer(POISON_PILL)
+        // Only dispose of detached resources outside the lock. The old reader
+        // must not reset shared session state after a new connection starts.
+        if (sockToClose != null || udpBridgeToClose > 0) {
+            CoroutineScope(Dispatchers.IO).launch {
+                try { sockToClose?.close() } catch (e: IOException) {
+                    Log.w(TAG, "Handshake socket close failed", e)
+                }
+                if (udpBridgeToClose > 0) tailnetManager?.closeUdpBridge(udpBridgeToClose)
+            }
         }
-        udpTransport.stop()
+    }
+
+    private fun deliverStill(gen: Long, picture: StillPicture) {
         synchronized(videoDispatchLock) {
-            videoGate.reset()
-            lastKeyframeAskMs = 0L
-        }
-        val tm = tailnetManager
-        if (udpBridgeToClose > 0) {
-            tm?.closeUdpBridge(udpBridgeToClose)
-        }
-        if (tcpBridgeToClose > 0) {
-            tm?.closeTcpBridge(tcpBridgeToClose)
-        }
-        _usingBuiltInTailnet.value = false
-        autoUnlockAttemptedForLockCycle = false
-        pendingEnableAwayAfterSetup = false
-        _unlockState.value = MacUnlockSessionState()
-        clipboardTransfer.reset()
-        try {
-            sockToClose?.close()
-        } catch (_: Exception) {
+            if (sessionGen.get() != gen || gen != nativeViewerGen || !isAuthenticated ||
+                intentionalDisconnect || currentDisplayConfig?.sessionMode != SessionMode.DESKTOP ||
+                videoPath.value == null || desktopFeatures.wallpaper.view.value.localResize
+            ) return
+            callbacks.onStillPicture(picture)
         }
     }
 
@@ -1927,8 +2418,11 @@ class YoseiSession(
         var askKeyframe = false
         synchronized(videoDispatchLock) {
             val prev = videoPath.value
+            val imageFrames = desktopFeatures.wallpaper.view.value.imageFrames
             if (videoGate.accept(source, frame)) {
+                lastAcceptedVideoMs = System.nanoTime() / 1_000_000L
                 if (prev != source) {
+                    lastInputUs = Long.MIN_VALUE
                     Log.i(TAG, "Video transport: $source on keyframe")
                     if (prev == VideoPath.UDP && source == VideoPath.TCP) {
                         udpTransport.resetVideoReassembler()
@@ -1936,22 +2430,19 @@ class YoseiSession(
                 }
                 // This just enqueues decoder input. Keep its order consistent
                 // with the gate even when both receive threads deliver at once.
+                imageFrames?.record(frame.ptsMicros)
                 callbacks.onVideoFrame(frame)
             } else if (!frame.keyframe && (prev == null || (prev == VideoPath.TCP && source == VideoPath.UDP))) {
-                val now = System.currentTimeMillis()
-                if (now - lastKeyframeAskMs > 800L) {
-                    lastKeyframeAskMs = now
-                    askKeyframe = true
-                }
+                askKeyframe = videoGate.allowKeyframeRequest(System.nanoTime(), probing = true)
             }
         }
         if (askKeyframe) {
-            requestKeyframe()
+            udpTransport.clearLastRepair()
+            sendControl(YoseiWire.buildKeyframeRequest())
         }
     }
 
     companion object {
         private const val TAG = "YoseiSession"
-        private val POISON_PILL = ByteArray(0)
     }
 }

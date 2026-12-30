@@ -10,8 +10,24 @@ internal class VideoFrameGate {
     private val active = MutableStateFlow<VideoPath?>(null)
     val path = active.asStateFlow()
     private var newestSendMicros = 0L
+    private var lastRequestNs: Long? = null
+
+    /** Coalesce simultaneous Surface, decoder and reassembler requests per missing picture. */
+    fun allowKeyframeRequest(nowNs: Long, probing: Boolean = false): Boolean =
+        queueKeyframeRequest(nowNs, probing) { true }
+
+    // Caller holds videoDispatchLock. A full writer is not a sent request.
+    fun queueKeyframeRequest(nowNs: Long, probing: Boolean = false, enqueue: () -> Boolean): Boolean {
+        val minInterval = if (probing) 800_000_000L else 200_000_000L
+        val last = lastRequestNs
+        if (last != null && nowNs - last < minInterval) return false
+        if (!enqueue()) return false
+        lastRequestNs = nowNs
+        return true
+    }
 
     fun reset() {
+        lastRequestNs = null
         newestSendMicros = 0L
         active.value = null
     }
@@ -27,6 +43,7 @@ internal class VideoFrameGate {
             (source == VideoPath.UDP || previous == VideoPath.UDP)
         ) return false
         newestSendMicros = maxOf(newestSendMicros, frame.sendMicros)
+        if (frame.keyframe) lastRequestNs = null
         if (source != previous) active.value = source
         return true
     }
